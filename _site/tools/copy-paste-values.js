@@ -26,11 +26,19 @@
     "TABLE", "TBODY", "TFOOT", "THEAD", "TR", "UL", "OL"
   ]);
   const VOID_TAGS = new Set(["br", "hr"]);
+  // Spans are bounded by the HTML limits, and the table result stops at a fixed cell budget,
+  // so a hostile colspan or rowspan cannot make the grid allocate without limit.
+  const MAX_COLSPAN = 1000;
+  const MAX_ROWSPAN = 65534;
+  const MAX_TABLE_CELLS = 100000;
+  // Word puts a comment's reference mark, its [AB1] anchor, and the comment text itself into the
+  // copied HTML, marked by these classes and mso- styles. The commented text is kept.
+  const WORD_COMMENT_CLASSES = new Set(["msocomanchor", "msocomoff", "msocomtxt", "msocommenttext"]);
 
   const editor = document.getElementById("hc-input");
   const status = document.getElementById("hc-status");
   const outputIds = [
-    "hc-text", "hc-urls-in-text", "hc-text-and-urls", "hc-link-list", "hc-html", "hc-markdown"
+    "hc-text", "hc-table", "hc-urls-in-text", "hc-text-and-urls", "hc-link-list", "hc-html", "hc-markdown"
   ];
 
   const countIds = [
@@ -70,6 +78,20 @@
     }
   }
 
+  function isWordComment(element) {
+    if (Array.from(element.classList).some(function (name) { return WORD_COMMENT_CLASSES.has(name.toLowerCase()); })) return true;
+    const style = (element.getAttribute("style") || "").toLowerCase().replace(/\s+/g, "");
+    if (/(?:^|;)mso-element:comment(?:-list)?(?:;|$)/.test(style)) return true;
+    if (style.includes("mso-special-character:comment")) return true;
+    return /^#_msocom_/i.test(element.getAttribute("href") || "");
+  }
+
+  function boundedSpan(value, maximum) {
+    const text = String(value || "").trim();
+    if (!/^[0-9]{1,6}$/.test(text)) return 1;
+    return Math.min(Math.max(Number(text), 1), maximum);
+  }
+
   function sanitizeNode(sourceNode, report) {
     if (sourceNode.nodeType === Node.TEXT_NODE) {
       return document.createTextNode(cleanUnicode(sourceNode.nodeValue));
@@ -79,6 +101,10 @@
     const sourceElement = sourceNode;
     const sourceTag = sourceElement.tagName.toUpperCase();
     if (DROP_ENTIRELY.has(sourceTag)) return null;
+    if (isWordComment(sourceElement)) {
+      report.removedComments = true;
+      return null;
+    }
 
     const targetTag = TAG_MAP.get(sourceTag);
     if (!targetTag) {
@@ -99,6 +125,12 @@
         report.removedLinks += 1;
       }
     }
+    if (targetTag === "td" || targetTag === "th") {
+      const colspan = boundedSpan(sourceElement.getAttribute("colspan"), MAX_COLSPAN);
+      const rowspan = boundedSpan(sourceElement.getAttribute("rowspan"), MAX_ROWSPAN);
+      if (colspan > 1) target.setAttribute("colspan", String(colspan));
+      if (rowspan > 1) target.setAttribute("rowspan", String(rowspan));
+    }
 
     Array.from(sourceElement.childNodes).forEach(function (child) {
       const safeChild = sanitizeNode(child, report);
@@ -115,7 +147,7 @@
 
   function sanitizeRoot(sourceRoot) {
     const safeRoot = document.createElement("div");
-    const report = { removedLinks: 0 };
+    const report = { removedLinks: 0, removedComments: false };
     Array.from(sourceRoot.childNodes).forEach(function (child) {
       const safeChild = sanitizeNode(child, report);
       if (safeChild) safeRoot.appendChild(safeChild);
@@ -130,7 +162,7 @@
     }
     const root = document.createElement("div");
     root.appendChild(document.createTextNode(cleanUnicode(plainText)));
-    return { root: root, report: { removedLinks: 0 } };
+    return { root: root, report: { removedLinks: 0, removedComments: false } };
   }
 
   function appendText(state, text) {
@@ -215,7 +247,13 @@
       const tag = TAG_MAP.get(node.tagName.toUpperCase());
       if (!tag) return Array.from(node.childNodes).map(serialize).join("");
       const href = tag === "a" ? safeHref(node.getAttribute("href")) : "";
-      const attribute = href ? " href=\"" + escapeHtml(href, true) + "\"" : "";
+      let attribute = href ? " href=\"" + escapeHtml(href, true) + "\"" : "";
+      if (tag === "td" || tag === "th") {
+        ["colspan", "rowspan"].forEach(function (name) {
+          const span = boundedSpan(node.getAttribute(name), name === "colspan" ? MAX_COLSPAN : MAX_ROWSPAN);
+          if (span > 1) attribute += " " + name + "=\"" + span + "\"";
+        });
+      }
       if (VOID_TAGS.has(tag)) return "<" + tag + ">";
       return "<" + tag + attribute + ">" + Array.from(node.childNodes).map(serialize).join("") + "</" + tag + ">";
     }
@@ -290,6 +328,69 @@
       .trim();
   }
 
+  // Plain table result. Each top-level table becomes a rectangular grid of trimmed cell text:
+  // a merged cell keeps its text in its first position and leaves the positions it covered empty,
+  // and rows or columns that hold no text at all are dropped. Text outside tables is ignored.
+  function cellText(cell) {
+    return plainTextFrom(cell, "label", true).replace(/\s+/g, " ").trim();
+  }
+
+  function tableGridsFrom(root) {
+    const tables = Array.from(root.querySelectorAll("table")).filter(function (table) {
+      return !table.parentElement || !table.parentElement.closest("table");
+    });
+    let budget = MAX_TABLE_CELLS;
+    const grids = [];
+    for (const table of tables) {
+      const rows = Array.from(table.querySelectorAll("tr")).filter(function (row) { return row.closest("table") === table; });
+      const grid = rows.map(function () { return []; });
+      for (let r = 0; r < rows.length; r += 1) {
+        let c = 0;
+        const cells = Array.from(rows[r].children).filter(function (cell) { return cell.tagName === "TD" || cell.tagName === "TH"; });
+        for (const cell of cells) {
+          while (grid[r][c] !== undefined) c += 1;
+          const colspan = boundedSpan(cell.getAttribute("colspan"), MAX_COLSPAN);
+          const rowspan = Math.min(boundedSpan(cell.getAttribute("rowspan"), MAX_ROWSPAN), rows.length - r);
+          budget -= colspan * rowspan;
+          if (budget < 0) return { grids: [], tooLarge: true };
+          const text = cellText(cell);
+          for (let dr = 0; dr < rowspan; dr += 1) {
+            for (let dc = 0; dc < colspan; dc += 1) {
+              grid[r + dr][c + dc] = dr === 0 && dc === 0 ? text : "";
+            }
+          }
+          c += colspan;
+        }
+      }
+      const width = grid.reduce(function (most, row) { return Math.max(most, row.length); }, 0);
+      const filled = grid.map(function (row) {
+        return Array.from({ length: width }, function (unused, index) { return row[index] || ""; });
+      }).filter(function (row) { return row.some(Boolean); });
+      const keep = Array.from({ length: width }, function (unused, index) {
+        return filled.some(function (row) { return row[index]; });
+      });
+      const trimmed = filled.map(function (row) { return row.filter(function (unused, index) { return keep[index]; }); });
+      if (trimmed.length) grids.push(trimmed);
+    }
+    return { grids: grids, tooLarge: false };
+  }
+
+  function tableTextFrom(grids) {
+    return grids.map(function (grid) {
+      return grid.map(function (row) { return row.join("\t"); }).join("\n");
+    }).join("\n\n");
+  }
+
+  // A bare table with a single-line grid and no fonts or colors, so Word builds a real table
+  // in the document's own style. An empty paragraph keeps two tables from merging on paste.
+  function tableHtmlFrom(grids) {
+    return grids.map(function (grid) {
+      return "<table border=\"1\" cellspacing=\"0\">" + grid.map(function (row) {
+        return "<tr>" + row.map(function (cell) { return "<td>" + escapeHtml(cell, false) + "</td>"; }).join("") + "</tr>";
+      }).join("") + "</table>";
+    }).join("<p></p>");
+  }
+
   function linkListFrom(root) {
     const seen = new Set();
     return Array.from(root.querySelectorAll("a[href]")).map(function (link) {
@@ -352,9 +453,14 @@
     document.getElementById("hc-count-reading").textContent = format(counts.readingMinutes) + " min";
   }
 
+  let latestTableHtml = "";
+
   function updateResults(optionalMessage) {
     const sanitized = sanitizeRoot(editor);
     const safeRoot = sanitized.root;
+    const tables = tableGridsFrom(safeRoot);
+    document.getElementById("hc-table").value = tableTextFrom(tables.grids);
+    latestTableHtml = tableHtmlFrom(tables.grids);
     const links = safeRoot.querySelectorAll("a[href]").length;
     const textOnly = plainTextFrom(safeRoot, "label");
     showCounts(textCounts(plainTextFrom(safeRoot, "label", true)));
@@ -365,7 +471,9 @@
     document.getElementById("hc-html").value = htmlFrom(safeRoot);
     document.getElementById("hc-markdown").value = markdownFrom(safeRoot);
 
-    if (optionalMessage) {
+    if (tables.tooLarge) {
+      setStatus("The table is larger than " + MAX_TABLE_CELLS.toLocaleString("en-US") + " cells, so the plain table result is empty.", "error");
+    } else if (optionalMessage) {
       setStatus(optionalMessage, "success");
     } else if (!textOnly) {
       setStatus("No content yet.", "");
@@ -390,9 +498,12 @@
 
     const converted = rootFromClipboard(html, plainText);
     editor.replaceChildren.apply(editor, Array.from(converted.root.childNodes));
-    updateResults(converted.report.removedLinks
-      ? "Pasted locally. " + converted.report.removedLinks + " unsafe or invalid link " + (converted.report.removedLinks === 1 ? "was" : "were") + " removed."
-      : "Pasted locally. All results are ready.");
+    const notes = [];
+    if (converted.report.removedLinks) {
+      notes.push(converted.report.removedLinks + " unsafe or invalid link " + (converted.report.removedLinks === 1 ? "was" : "were") + " removed.");
+    }
+    if (converted.report.removedComments) notes.push("Word comments were removed.");
+    updateResults("Pasted locally. " + (notes.length ? notes.join(" ") : "All results are ready."));
   });
 
   editor.addEventListener("input", function () {
@@ -448,9 +559,24 @@
       return;
     }
 
+    const label = button.closest(".hc-result-card").querySelector("h3").textContent;
+    // The plain table goes out as HTML and as tab-separated text, so Word, Pages, and Google Docs
+    // paste a real table and plain-text targets get one row per line.
+    const richTable = button.dataset.output === "hc-table" && latestTableHtml
+      && typeof window.ClipboardItem === "function" && typeof navigator.clipboard.write === "function";
+
     try {
-      await navigator.clipboard.writeText(output.value);
-      setStatus("Copied " + button.closest(".hc-result-card").querySelector("h3").textContent + ".", "success");
+      if (richTable) {
+        await navigator.clipboard.write([new ClipboardItem({
+          "text/html": new Blob([latestTableHtml], { type: "text/html" }),
+          "text/plain": new Blob([output.value], { type: "text/plain" })
+        })]);
+      } else {
+        await navigator.clipboard.writeText(output.value);
+      }
+      setStatus(button.dataset.output === "hc-table" && !richTable && output.value
+        ? "Copied the table as tab-separated text. In Word, use Table > Convert > Convert Text to Table."
+        : "Copied " + label + ".", "success");
     } catch (error) {
       output.focus();
       output.select();
@@ -467,6 +593,8 @@
     htmlFrom: htmlFrom,
     markdownFrom: markdownFrom,
     linkListFrom: linkListFrom,
+    tableGridsFrom: tableGridsFrom,
+    tableHtmlFrom: tableHtmlFrom,
     textCounts: textCounts,
     safeHref: safeHref
   });
