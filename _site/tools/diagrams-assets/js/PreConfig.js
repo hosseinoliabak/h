@@ -8,7 +8,6 @@
  */
 // Overrides of global vars need to be pre-loaded
 window.DRAWIO_PUBLIC_BUILD = true;
-
 // Diagrams: same-origin export endpoint.
 //
 // This MUST stay truthy and MUST NOT be removed. js/diagramly/Init.js falls back
@@ -32,6 +31,14 @@ window.DRAWIO_LIGHTBOX_URL = '/tools/diagrams-assets/lightbox';
 // user's file to a third-party server. Pointed at a same-origin path that is
 // not served, so the feature fails closed rather than transmitting the file.
 window.VSS_CONVERT_URL = '/tools/diagrams-assets/vss-convert';
+
+// Diagrams: AI diagram generation. Upstream 32.x defaults this to
+// https://www.draw.io/generate/v3 on every host other than its own, which would
+// send the user's prompt to draw.io's hosted service. Generate is already off
+// here (Editor.enableAi is false outside draw.io's hosts), and this same-origin
+// path is not served, so the feature also fails closed if it is ever switched on.
+// Must stay truthy or the upstream default returns.
+window.GENERATE_URL = '/tools/diagrams-assets/generate';
 window.DRAW_MATH_URL = 'math4/es5';
 window.DRAWIO_CONFIG = null; // Replace with your custom draw.io configurations. For more details, https://www.drawio.com/doc/faq/configure-diagram-editor
 urlParams['sync'] = 'manual';

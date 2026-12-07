@@ -3803,6 +3803,11 @@
 			mxUtils.getValue(this.style, 'depth', this.depth))));
 
 		c.translate(x, y);
+		// Round joins, as the stencil sets and the spine switch uses. Each
+		// face is stroked as its own closed polygon, and the right face has
+		// two 45 degree corners, where a miter join spikes about two and a
+		// half stroke widths past the outline.
+		c.setLineJoin('round');
 
 		if (dy <= 0 && dx <= 0)
 		{

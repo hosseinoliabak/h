@@ -16,7 +16,28 @@ var GOOGLE_SHEET_MAX_AREA = 1000000; // The maximum number of pixels is 1 millio
 // Maximum number of pages in the print output so that extreme cell
 // coordinates cannot block the renderer with an excessive number of pages
 var MAX_PRINT_PAGE_COUNT = 1000;
+// Time in ms that the export waits for the traces of the outlines of images
+// (see Graph.waitForOutlines)
+var OUTLINE_TIMEOUT = 10000;
+// Time in ms that the export waits for the images of the pages (see
+// waitForImage). The CLI has no limit of its own by default and waits this long
+// after the last image that loaded or failed, as images queue for the
+// connections of the browser. The export service waits this long for all images,
+// as this limit and OUTLINE_TIMEOUT, which add up, must stay below the 30 s that
+// it waits for a page.
+var IMAGE_TIMEOUT = 15000;
+// Time in ms that the CLI waits for all images, as a server that answers each
+// image just before IMAGE_TIMEOUT could hold it for hours
+var MAX_IMAGE_TIMEOUT = 300000;
 var shadowBlocker = null;
+
+// This page loads no resources, so the XML and JSON exports named the page
+// that a file without pages gets (a bare mxGraphModel, CSV or Mermaid input)
+// pageWithNumber [jgraph/drawio-desktop#2591]
+if (mxResources.resources['pageWithNumber'] == null)
+{
+	mxResources.parse('pageWithNumber=Page-{1}');
+}
 
 /**
  * Adds shadow blocker style.
@@ -124,7 +145,8 @@ if (mxIsElectron)
 }
 
 // TODO Add support for loading math from a local folder
-Editor.initMath((remoteMath? 'https://app.diagrams.net/' : '') + 'math4/es5/startup.js');
+// Same single file as the default in Editor.initMath
+Editor.initMath((remoteMath? 'https://app.diagrams.net/' : '') + 'math4/es5/drawio-mathjax.min.js');
 
 // Marks individual font and CSS URLs as preloaded
 var fontPreload = {};
@@ -164,73 +186,220 @@ function exportUsesMath(xml)
 	}
 };
 
-// Returns the HTML of every cell label in the given diagram XML that contains
-// math delimiters, across all pages, as an array of individual label strings.
-// Used to warm up MathJax (load the TeX packages and font chunks those formulas
-// need) before the crop bounds are measured, so the synchronous typeset in
-// renderPage succeeds rather than throwing MathJax's "retry" for a not-yet-
-// loaded package. Kept per-label (not concatenated) so each label is sanitized
-// and typeset in its own element, mirroring the per-cell render — a bare '<' in
-// one label (e.g. the TeX relation in "$x<y$") cannot merge into the next label
-// and realign its math delimiters. [jgraph/drawio#5564]
-function collectMathLabels(xml)
+/**
+ * Returns the model nodes of the pages of the given mxfile or model node (see
+ * Editor.extractGraphModel) that have shapes with perimeter=outlinePerimeter
+ * (see Graph.isOutlinePerimeter), or null.
+ */
+function getOutlinePages(node)
 {
-	var labels = [];
+	var pages = [];
 
 	try
 	{
-		var node = mxUtils.parseXml(xml).documentElement;
-		var models = [];
+		var models = [node];
 
 		if (node.nodeName == 'mxfile')
 		{
 			var diagrams = node.getElementsByTagName('diagram');
+			models = [];
 
 			for (var i = 0; i < diagrams.length; i++)
 			{
-				var model = Editor.parseDiagramNode(diagrams[i]);
-
-				if (model != null)
-				{
-					models.push(model);
-				}
+				models.push(Editor.parseDiagramNode(diagrams[i]));
 			}
-		}
-		else
-		{
-			models.push(node);
 		}
 
 		for (var i = 0; i < models.length; i++)
 		{
-			// Reads both mxCell value and object/UserObject label attributes
-			var elts = models[i].getElementsByTagName('*');
+			var cells = (models[i] != null) ? models[i].getElementsByTagName('mxCell') : [];
 
-			for (var j = 0; j < elts.length; j++)
+			for (var j = 0; j < cells.length; j++)
 			{
-				var value = (elts[j].getAttribute != null) ? elts[j].getAttribute('value') : null;
-				var label = (elts[j].getAttribute != null) ? elts[j].getAttribute('label') : null;
-
-				if (value != null && Editor.containsMath(value))
+				if (/(^|;)\s*perimeter=outlinePerimeter\s*(;|$)/.test(cells[j].getAttribute('style') || ''))
 				{
-					labels.push(value);
-				}
-
-				if (label != null && Editor.containsMath(label))
-				{
-					labels.push(label);
+					pages.push(models[i]);
+					break;
 				}
 			}
 		}
 	}
 	catch (e)
 	{
-		// Falls back to no warm-up; renderPage's typeset may then miss lazily
-		// loaded packages, but the export still proceeds.
+		// Renders without waiting for outlines
 	}
 
-	return labels;
+	return (pages.length > 0) ? pages : null;
 };
+
+/**
+ * Returns the given XML of a converted Mermaid diagram as a file whose page
+ * has the text alternative of the diagram as its Alt Text (see
+ * EditorUi.createMermaidPageXml), which the SVG export writes as its title.
+ * Checks the function as this file can be newer than app.min.js after a
+ * release.
+ */
+function getMermaidPageXml(editorUi, xml)
+{
+	return (typeof editorUi.createMermaidPageXml === 'function') ?
+		editorUi.createMermaidPageXml(xml) : xml;
+};
+
+/**
+ * Returns the page background of the given value (see Graph.parseBackground,
+ * which removes values that are nested too deeply to show), or the value if
+ * the app has no such function.
+ */
+function parseBackground(value)
+{
+	return (typeof Graph.parseBackground === 'function') ?
+		Graph.parseBackground(value) : value;
+}
+
+/**
+ * Shows, hides and styles the cells of the page with the given ID in the given
+ * graph as the window that sent the export showed them (the steps of custom
+ * links in locked files and read-only windows, see EditorUi.getCellViewState),
+ * in the view of the graph only (Graph.cellViewVisibility and
+ * Graph.cellViewStyles). The model is not changed, so a copy of the diagram in
+ * the output keeps the file's state. The state maps the ID of a page (0 for a
+ * diagram without pages) to the visibility (cell ID to true or false) and the
+ * styles (cell ID to a list of [key, value], a null value removes the key) of
+ * its cells. Of the styles of a cell only the last maxStyleKeys pairs are read
+ * and the last value of each key is used. Anything else in it is ignored, as
+ * is the state if the graph has no view of its own for cells (this file can be
+ * newer than app.min.js after a release). Returns true if the view changed.
+ */
+function applyCellViewState(graph, state, pageId)
+{
+	var has = function(obj, key)
+	{
+		return obj != null && typeof obj === 'object' &&
+			Object.prototype.hasOwnProperty.call(obj, key);
+	};
+
+	var page = (pageId != null) ? (has(state, pageId) ? state[pageId] : null) :
+		(has(state, '0') ? state['0'] : null);
+
+	if (page == null || typeof page !== 'object' || typeof mxDictionary !== 'function' ||
+		typeof graph.refreshCellViewVisibility !== 'function' ||
+		typeof graph.refreshCellViewStyles !== 'function' ||
+		typeof graph.getStyleInView !== 'function')
+	{
+		return false;
+	}
+
+	var model = graph.getModel();
+
+	// Only cells of the model with the given ID (no table rows or cells, whose
+	// visibility the window does not change either)
+	var getCell = function(id)
+	{
+		var cell = model.getCell(id);
+
+		return (cell instanceof mxCell && cell.getId() == id && model.contains(cell)) ? cell : null;
+	};
+
+	var hidden = [];
+	var styled = [];
+
+	if (page.visible != null && typeof page.visible === 'object')
+	{
+		for (var id in page.visible)
+		{
+			var cell = has(page.visible, id) ? getCell(id) : null;
+			var visible = page.visible[id];
+
+			if (cell != null && typeof visible === 'boolean' && !graph.isTableRow(cell) &&
+				!graph.isTableCell(cell) && model.isVisible(cell) != visible)
+			{
+				if (graph.cellViewVisibility == null)
+				{
+					graph.cellViewVisibility = new mxDictionary();
+				}
+
+				graph.cellViewVisibility.put(cell, {cell: cell, visible: visible});
+				hidden.push(cell);
+			}
+		}
+	}
+
+	if (page.styles != null && typeof page.styles === 'object')
+	{
+		for (var id in page.styles)
+		{
+			var cell = has(page.styles, id) ? getCell(id) : null;
+			var list = page.styles[id];
+			var styles = [];
+
+			if (cell != null && Array.isArray(list))
+			{
+				// One value for each key, the last, in the order in which the
+				// keys were last set, as the window keeps them (see
+				// Graph.putCellStylesInView). Only the last maxStyleKeys pairs
+				// of each cell are read: the window sends each key of a cell
+				// once and keeps at most as many keys (maxCellViewStyleKeys),
+				// so every state that it can hold is drawn, and as each key is
+				// a pass over the style of the cell (see Graph.getStyleInView)
+				// a request cannot make the styles of its cells take more than
+				// linear time. No limit for all cells, which would draw cells
+				// of a page with many styled cells as in the file (the cells
+				// are those of the diagram of the request).
+				var keys = Object.create(null);
+				var first = Math.max(0, list.length - applyCellViewState.maxStyleKeys);
+
+				for (var i = list.length - 1; i >= first; i--)
+				{
+					var key = (Array.isArray(list[i])) ? list[i][0] : null;
+					var value = (Array.isArray(list[i])) ? list[i][1] : null;
+
+					// Keys of the prototype are not styles (the parsed style is
+					// an object)
+					if (typeof key === 'string' && key.length > 0 && key != '__proto__' &&
+						key != 'constructor' && key != 'prototype' && (value == null ||
+						typeof value === 'string' || typeof value === 'number' ||
+						typeof value === 'boolean') && keys[key] !== true)
+					{
+						keys[key] = true;
+						styles.push({key: key, value: value});
+					}
+				}
+
+				styles.reverse();
+			}
+
+			if (styles.length > 0)
+			{
+				if (graph.cellViewStyles == null)
+				{
+					graph.cellViewStyles = new mxDictionary();
+				}
+
+				graph.cellViewStyles.put(cell, {cell: cell, styles: styles});
+				styled.push(cell);
+			}
+		}
+	}
+
+	if (hidden.length > 0)
+	{
+		graph.refreshCellViewVisibility(hidden);
+	}
+
+	if (styled.length > 0)
+	{
+		graph.refreshCellViewStyles(styled);
+	}
+
+	return hidden.length > 0 || styled.length > 0;
+};
+
+/**
+ * Most [key, value] pairs that applyCellViewState reads for the styles of a
+ * cell (the last ones), as many keys as the window sets on a cell
+ * (Graph.maxCellViewStyleKeys), each once.
+ */
+applyCellViewState.maxStyleKeys = 256;
 
 function render(data)
 {
@@ -244,17 +413,12 @@ function render(data)
 		mxUtils.preferDarkColor = data.theme == 'dark';
 	}
 
-	// Math typesetting must be available AND the TeX packages/font chunks that
-	// the diagram's formulas need must be loaded before the diagram is measured
-	// below, so the export crop follows the rendered math size rather than the
-	// raw formula source. MathJax loads asynchronously (see Editor.initMath) and
-	// additionally loads TeX extension packages and font chunks lazily on first
-	// use, so the synchronous MathJax.typeset in renderPage throws a "retry" for
-	// any formula that needs a not-yet-loaded package (e.g. \boldsymbol,
-	// \mathcal, gathered) and the bounds fall back to the wide source size. So
-	// when the diagram uses math, wait for MathJax, then warm it up by typesetting
-	// the diagram's math labels via the promise-based API (which performs the
-	// async loads) and only then render. [jgraph/drawio#5564]
+	// Math typesetting must be available before the diagram is measured below,
+	// so the export crop follows the rendered math size rather than the raw
+	// formula source. MathJax is only loaded when needed (see Editor.initMath),
+	// so when the diagram uses math, load it and wait for it before rendering.
+	// Typesetting is synchronous once it has loaded (see etc/mathjax).
+	// [jgraph/drawio#5564]
 	if (Editor.mathOutputSize && data.xml != null && !data.mathChecked &&
 		exportUsesMath(data.xml))
 	{
@@ -262,86 +426,17 @@ function render(data)
 		data.mathChecked = true;
 		var mathWaitStart = Date.now();
 
-		var warmUpMath = function()
+		if (typeof Editor.loadMath === 'function')
 		{
-			// Typesets the diagram's math labels off-screen so MathJax loads
-			// every TeX package and font chunk they need; the synchronous typeset
-			// in renderPage then succeeds and the crop reflects the rendered math.
-			try
-			{
-				var labels = collectMathLabels(data.xml);
-
-				if (labels.length == 0)
-				{
-					render(data);
-					return;
-				}
-
-				var div = document.createElement('div');
-				div.style.cssText = 'position:absolute;visibility:hidden;' +
-					'left:-10000px;top:-10000px;';
-
-				// One element per label (sanitized individually, mirroring the
-				// per-cell render) so a '<' in one label cannot corrupt the next.
-				for (var i = 0; i < labels.length; i++)
-				{
-					var lbl = document.createElement('div');
-					lbl.innerHTML = Graph.sanitizeHtml(labels[i]);
-					div.appendChild(lbl);
-				}
-
-				document.body.appendChild(div);
-
-				var proceeded = false;
-
-				// Idempotent: guards against being invoked by both the resolve
-				// and reject handlers (e.g. if render below throws synchronously),
-				// which would otherwise start a second render pass on the same data.
-				var done = function()
-				{
-					if (proceeded)
-					{
-						return;
-					}
-
-					proceeded = true;
-
-					if (div.parentNode != null)
-					{
-						div.parentNode.removeChild(div);
-					}
-
-					render(data);
-				};
-
-				MathJax.typesetPromise([div]).then(done)['catch'](function(e)
-				{
-					if (window.console != null)
-					{
-						console.log('Error in MathJax export warm-up: ' + e);
-					}
-
-					done();
-				});
-			}
-			catch (e)
-			{
-				// Any failure just proceeds to render without the warm-up.
-				render(data);
-			}
-		};
+			Editor.loadMath();
+		}
 
 		var waitForMath = function()
 		{
 			// Falls back to rendering without waiting after a timeout so a
 			// missing or broken MathJax never blocks the export indefinitely.
-			if (typeof MathJax !== 'undefined' &&
-				typeof MathJax.typeset === 'function' &&
-				typeof MathJax.typesetPromise === 'function')
-			{
-				warmUpMath();
-			}
-			else if (Date.now() - mathWaitStart > 10000)
+			if ((typeof DrawioMathJax !== 'undefined' && typeof DrawioMathJax.typeset === 'function') ||
+				Date.now() - mathWaitStart > 10000)
 			{
 				render(data);
 			}
@@ -423,7 +518,7 @@ function render(data)
 
 			editorUi.parseMermaidDiagram(data.mermaid, null, function(xml)
 			{
-				data.xml = xml;
+				data.xml = getMermaidPageXml(editorUi, xml);
 				delete data.mermaid;
 				render(data);
 			}, function(e)
@@ -478,14 +573,14 @@ function render(data)
 			{
 				editorUi.parseMermaidDiagram(data.mermaid, null, function(xml)
 				{
-					data.xml = xml;
+					data.xml = getMermaidPageXml(editorUi, xml);
 					delete data.mermaid;
 					render(data);
 				}, function(e)
 				{
 					electron.sendMessage('export-error',
 						'Error parsing Mermaid: ' + (e.message || e));
-				}, null, true);
+				});
 			}
 			catch (e)
 			{
@@ -738,45 +833,53 @@ function render(data)
 	// remaining pages, then re-enters render() with the laid-out XML. Runs after
 	// PNG/PDF extraction so data.xml is real XML; the isPng/isPdf flags are
 	// cleared so the re-entry doesn't re-extract.
-	if (data.layout != null)
+	// --normalize shares this path: both work on the decoded model of the first
+	// page and hand the re-encoded XML back to render(). Normalization runs
+	// first, so a layout sees edges filed at their nearest common ancestor.
+	if (data.layout != null || data.normalize)
 	{
-		if (typeof ElkLayout === 'undefined')
-		{
-			electron.sendMessage('export-error', 'Layout engine not available');
-			return graph;
-		}
-
-		var layoutIsJson = mxUtils.trim(data.layout).charAt(0) == '[';
+		var layoutIsJson = false;
 		var layoutList = null;
 		var elkPreset = null;
 
-		if (layoutIsJson)
+		if (data.layout != null)
 		{
-			try
+			if (typeof ElkLayout === 'undefined')
 			{
-				layoutList = JSON.parse(data.layout);
-			}
-			catch (e)
-			{
-				electron.sendMessage('export-error', 'Invalid layout JSON: ' + (e.message || e));
+				electron.sendMessage('export-error', 'Layout engine not available');
 				return graph;
 			}
-		}
-		else if (typeof LibavoidRouting !== 'undefined' &&
-			mxUtils.trim(data.layout) === LibavoidRouting.LAYOUT_NAME)
-		{
-			// Bare libavoid shorthand -> JSON list, routed via createLayouts below.
-			layoutList = [{layout: LibavoidRouting.LAYOUT_NAME}];
-			layoutIsJson = true;
-		}
-		else
-		{
-			elkPreset = (ElkLayout.MENU_PRESETS != null) ? ElkLayout.MENU_PRESETS[data.layout] : null;
 
-			if (elkPreset == null)
+			layoutIsJson = mxUtils.trim(data.layout).charAt(0) == '[';
+
+			if (layoutIsJson)
 			{
-				electron.sendMessage('export-error', 'Unknown layout: ' + data.layout);
-				return graph;
+				try
+				{
+					layoutList = JSON.parse(data.layout);
+				}
+				catch (e)
+				{
+					electron.sendMessage('export-error', 'Invalid layout JSON: ' + (e.message || e));
+					return graph;
+				}
+			}
+			else if (typeof LibavoidRouting !== 'undefined' &&
+				mxUtils.trim(data.layout) === LibavoidRouting.LAYOUT_NAME)
+			{
+				// Bare libavoid shorthand -> JSON list, routed via createLayouts below.
+				layoutList = [{layout: LibavoidRouting.LAYOUT_NAME}];
+				layoutIsJson = true;
+			}
+			else
+			{
+				elkPreset = (ElkLayout.MENU_PRESETS != null) ? ElkLayout.MENU_PRESETS[data.layout] : null;
+
+				if (elkPreset == null)
+				{
+					electron.sendMessage('export-error', 'Unknown layout: ' + data.layout);
+					return graph;
+				}
 			}
 		}
 
@@ -790,8 +893,9 @@ function render(data)
 
 		if (modelNode == null)
 		{
-			// Nothing to lay out (e.g. empty file); render as-is.
+			// Nothing to work on (e.g. empty file); render as-is.
 			delete data.layout;
+			delete data.normalize;
 			render(data);
 			return graph;
 		}
@@ -824,17 +928,38 @@ function render(data)
 			return graph;
 		}
 
-		// Build the layout instances bound to the offscreen graph. JSON goes
-		// through createLayouts (same path as the dialog); a preset becomes a
-		// single ElkLayout with the menu's canonical edge treatment.
-		var layouts;
+		// Build the steps bound to the offscreen graph. Normalization is a
+		// plain execute(parent) step, so it rides the same sequence runner as
+		// the layouts. Layout JSON goes through createLayouts (same path as
+		// the dialog); a preset becomes a single ElkLayout with the menu's
+		// canonical edge treatment.
+		var layouts = [];
+
+		// The desktop CLI has a limit of its own (--timeout, none by default),
+		// so ELK's limit of 60 s (drawio-elk since 0.1.0+commit.fe0e3f2) must
+		// not end a layout there. timeLimit 0 is no limit. It reaches the ELK
+		// layouts alone (createLayouts passes elkOptions to nothing else) and
+		// never comes from the layout JSON (elkConfigToOptions drops it). An
+		// export service keeps ELK's limit.
+		var elkRunOptions = (mxIsElectron) ? {timeLimit: 0} : null;
+
+		if (data.normalize)
+		{
+			layouts.push({execute: function()
+			{
+				layoutGraph.normalizeModel();
+			}});
+		}
 
 		try
 		{
-			layouts = layoutIsJson ?
-				layoutGraph.createLayouts(layoutList) :
-				[new ElkLayout(layoutGraph, elkPreset.algorithm,
-					elkPreset.options, ElkLayout.CANONICAL_EDGE)];
+			if (data.layout != null)
+			{
+				layouts = layouts.concat(layoutIsJson ?
+					layoutGraph.createLayouts(layoutList, elkRunOptions) :
+					[new ElkLayout(layoutGraph, elkPreset.algorithm, elkPreset.options,
+						Object.assign({}, ElkLayout.CANONICAL_EDGE, elkRunOptions))]);
+			}
 		}
 		catch (e)
 		{
@@ -898,6 +1023,7 @@ function render(data)
 			}
 
 			delete data.layout;
+			delete data.normalize;
 			render(data);
 		};
 
@@ -1006,11 +1132,51 @@ function render(data)
 		return editorUi.createFileData(editorUi.getXmlFileData(null, null, uncompressed));
 	};
 
-	if (mxIsElectron && data.format == 'xml')
+	// Returns the output of File > Export as > JSON for all pages or for the
+	// pages from data.from to data.to (the first page by default). Runs before
+	// the page selection below, so it selects the pages itself, with the same
+	// rules [jgraph/drawio-desktop#2591]
+	function getFileJson()
+	{
+		var fileNode = origXmlDoc.documentElement;
+
+		if (data.allPages != '1' && fileNode.nodeName == 'mxfile')
+		{
+			var pages = fileNode.getElementsByTagName('diagram');
+
+			if (pages.length > 1)
+			{
+				var first = Math.max(0, Math.min(parseInt(data.from) || 0, pages.length - 1));
+				var last = parseInt(data.to);
+				last = isNaN(last) ? first : Math.max(first, Math.min(last, pages.length - 1));
+				var pagesNode = fileNode.cloneNode(false);
+				pagesNode.removeAttribute('pages');
+
+				for (var i = first; i <= last; i++)
+				{
+					pagesNode.appendChild(pages[i].cloneNode(true));
+				}
+
+				fileNode = pagesNode;
+			}
+		}
+
+		var xml = mxUtils.getXml(fileNode);
+		var editorUi = new HeadlessEditorUi();
+		editorUi.setCurrentFile(new LocalFile(editorUi, xml));
+		editorUi.setFileData(xml);
+
+		return JSON.stringify(editorUi.createJsonForExport(true,
+			data.embedXml == '1', false, false), null, 2);
+	};
+
+	// JSON goes on the xml-data message as well, as both are file text
+	if (mxIsElectron && (data.format == 'xml' || data.format == 'json'))
 	{
 		try
 		{
-			electron.sendMessage('xml-data', getFileXml(data.uncompressed));
+			electron.sendMessage('xml-data', (data.format == 'json') ?
+				getFileJson() : getFileXml(data.uncompressed));
 		}
 		catch(e)
 		{
@@ -1018,6 +1184,51 @@ function render(data)
 		}
 		
 		return;
+	}
+
+	// Shapes with perimeter=outlinePerimeter end edges on the outline of what
+	// they paint, and the images of the outlines are traced asynchronously (see
+	// Graph.getImageOutline). Renders the pages once to start the traces and
+	// re-enters render() when they are done, so that the edges on all pages
+	// end on the outlines.
+	var outlinePages = (!data.outlinesTraced && typeof graph.waitForOutlines === 'function') ?
+		getOutlinePages(node) : null;
+
+	if (outlinePages != null)
+	{
+		data.outlinesTraced = true;
+
+		for (var i = 0; i < outlinePages.length; i++)
+		{
+			new mxCodec(outlinePages[i].ownerDocument).decode(outlinePages[i], graph.getModel());
+		}
+
+		if (graph.hasPendingOutlines())
+		{
+			// data.xml is the extracted XML and data.scale a number by now (see
+			// the PNG/PDF extraction and autoScale above)
+			if (extras != null && (extras.isPng || extras.isPdf))
+			{
+				extras.isPng = false;
+				extras.isPdf = false;
+				data.extras = JSON.stringify(extras);
+			}
+
+			if (autoScale)
+			{
+				data.scale = 'auto';
+			}
+
+			graph.waitForOutlines(function()
+			{
+				graph.destroy();
+				render(data);
+			}, OUTLINE_TIMEOUT);
+
+			return graph;
+		}
+
+		graph.getModel().clear();
 	}
 
 	// Handles mxfile
@@ -1073,7 +1284,13 @@ function render(data)
 			for (var i = 0; i < links.length; i++)
 			{
 				var href = links[i].getAttribute('href');
-				
+
+				// The href added here replaces the link in rewritePageLinks
+				if (href == null)
+				{
+					href = links[i].getAttribute('xlink:href');
+				}
+
 				if (isLinkIgnored(graph, href))
 				{
 					links[i].setAttribute('href', '#');
@@ -1090,20 +1307,123 @@ function render(data)
 	var expScale;
 	// Waits for all images to finish loading
 	var cache = new Object();
+	// Sources of the images that reached the deadline of the images
+	var stalledImages = [];
+	// Functions that end the waits of the images that have not finished
+	var pendingImages = new Set();
 	var math = false;
-	
+	// True if any rendered page enables math
+	var mathUsed = false;
+	// SVGs of the pages in SVG exports of all pages
+	var svgPages = null;
+
+	// Returns the SVG of the page in the graph (see EditorUi.exportSvg)
+	function getSvg()
+	{
+		// An explicit --transparent (data.bg == 'none') forces a transparent
+		// background; otherwise the page background is read from the diagram XML
+		// (graph.background is not populated in this headless renderer, as the
+		// model is decoded directly without setGraphXml) [jgraph/drawio-desktop#2469]
+		var bg = (data.bg == mxConstants.NONE) ? null :
+			parseBackground(xmlDoc.documentElement.getAttribute('background'));
+
+		if (bg == mxConstants.NONE || bg == '')
+		{
+			bg = null;
+		}
+
+		var theme = 'auto';
+
+		if (data.theme != null)
+		{
+			theme = data.theme;
+		}
+
+		var linkTarget = null;
+
+		if (data.linkTarget == 'same-win')
+		{
+			linkTarget = '_top';
+		}
+		else if (data.linkTarget == 'new-win')
+		{
+			linkTarget = '_blank';
+		}
+
+		// Page-size export uses the page rectangle as the crop
+		// (see imagePageVisible in renderPage, which installs the
+		// getBackgroundPageBounds override that getSvg uses)
+		// Cell Metadata in the export dialog: adds the properties of
+		// the cells as data-meta-* attributes, and Tags and Layers
+		// (embedTagsAndLayers, off if absent) the tags and the names of
+		// the layers as data-tags and data-layer (see createSvgImageExport)
+		var addTags = data.embedTagsAndLayers == '1';
+		var imgExport = (data.embedCellMetadata == '1' || addTags) ?
+			graph.createSvgImageExport(data.embedCellMetadata == '1', null, null, addTags) : null;
+
+		// getSvg adds the gradient of the page background only for
+		// the background color of the page (see
+		// Graph.getBackgroundGradient), which is not set here
+		var graphBackground = graph.background;
+		var svgRoot = null;
+		graph.background = bg;
+
+		try
+		{
+			// optimizeSvg: no fallback text of the labels (see doSend)
+			svgRoot = graph.getSvg(bg, expScale, data.border, false, null,
+				true, null, imgExport, linkTarget, null, null, theme,
+				(data.exportType == 'page') ? 'page' : null, null, null,
+				null, null, data.optimizeSvg == '1');
+		}
+		finally
+		{
+			graph.background = graphBackground;
+		}
+
+		// Uses the attribute as the graph keeps the shadow of previous pages
+		if (xmlDoc.documentElement.getAttribute('shadow') == '1')
+		{
+			graph.addSvgShadow(svgRoot);
+		}
+
+		// Text alternative of the page (see DiagramPage.getAlt). Checks the
+		// function as this file can be newer than app.min.js after a release.
+		if (diagrams != null && diagrams[from] != null &&
+			typeof Graph.addSvgTitle === 'function')
+		{
+			Graph.addSvgTitle(svgRoot, diagrams[from].getAttribute('alt'));
+		}
+
+		return svgRoot;
+	};
+
 	// Decrements waitCounter and invokes callback when finished
 	function decrementWaitCounter()
 	{
 		if (--waitCounter < 1)
 		{
+			// Makes math selectable in PDF output, see Editor.addMathTextLayer
+			if (mathUsed && data.format == 'pdf' && typeof Editor.addMathTextLayer === 'function')
+			{
+				Editor.addMathTextLayer(document.body);
+			}
+
 			//Note: This code targets Chrome as it is the browser used by export server
 			//Ensure that all fonts have been loaded, this promise is never rejected
 			document.fonts.ready.then(function() 
 			{
 				// Rewrite page links
 				Graph.rewritePageLinks(document);
-				
+
+				// The browser resolves the links in PDFs against this page. Runs
+				// after the math is typeset, as \href adds links to the output.
+				if ((data.format == 'pdf' || data.print) &&
+					typeof graph.updateFileBaseLinks === 'function')
+				{
+					graph.updateFileBaseLinks(document, true);
+				}
+
 				var doneDiv = document.createElement("div");
 				var pageCount = diagrams != null? diagrams.length : 1;
 				doneDiv.id = 'LoadingComplete';
@@ -1122,61 +1442,74 @@ function render(data)
 						electron.registerMsgListener('get-svg-data', (arg) => 
 						{
 							graph.mathEnabled = math; //Enable math such that getSvg works as expected
-							// Returns the exported SVG for the given graph (see EditorUi.exportSvg).
-							// An explicit --transparent (data.bg == 'none') forces a transparent
-							// background; otherwise the page background is read from the diagram XML
-							// (graph.background is not populated in this headless renderer, as the
-							// model is decoded directly without setGraphXml) [jgraph/drawio-desktop#2469]
-							var bg = (data.bg == mxConstants.NONE) ? null :
-								xmlDoc.documentElement.getAttribute('background');
+							var svgRoot = (svgPages != null) ?
+								Graph.createSvgWithViews(svgPages, 0) : getSvg();
 
-							if (bg == mxConstants.NONE || bg == '')
-							{
-								bg = null;
-							}
-
-							var theme = 'auto';
-
-							if (data.theme != null)
-							{
-								theme = data.theme;
-							}
-							
-							var linkTarget = null;
-
-							if (data.linkTarget == 'same-win')
-							{
-								linkTarget = '_top';
-							}
-							else if (data.linkTarget == 'new-win')
-							{
-								linkTarget = '_blank';
-							}
-
-							// Page-size export uses the page rectangle as the crop
-							// (see imagePageVisible in renderPage, which installs the
-							// getBackgroundPageBounds override that getSvg uses)
-							var svgRoot = graph.getSvg(bg, expScale, data.border, false, null,
-								true, null, null, linkTarget, null, null, theme,
-								(data.exportType == 'page') ? 'page' : null);
-							
-							if (graph.shadowVisible)
-							{
-								graph.addSvgShadow(svgRoot);
-							}
-							
 							// TODO addFontCss cannot be used as it requires this
 							// Adds CSS
 							//Editor.prototype.addFontCss(svgRoot);
-							
-							if (math)
+
+							if (mathUsed)
 							{
 								Editor.prototype.addMathCss(svgRoot);
 							}
 						
-							function doSend() 
+							// svgImageSize (original, actual or small): the size of the
+							// embedded bitmaps (see EditorUi.resampleSvgImages). The copy
+							// of the diagram (embedXml) is separate from the picture and
+							// keeps them as they are. A value that is not an image size,
+							// or an SVG without embedded bitmaps, is ignored with a warning
+							// (fixed texts, without the value). Checks the function as this
+							// file can be newer than app.min.js after a release.
+							function resampleImages(done)
+							{
+								var imageSize = data.svgImageSize;
+
+								if (imageSize == null || imageSize === '' || imageSize == 'original')
+								{
+									done();
+								}
+								else if (typeof EditorUi.resampleSvgImages !== 'function')
+								{
+									console.warn('svgImageSize ignored: not supported by this version');
+									done();
+								}
+								else if (!EditorUi.isSvgImageSize(imageSize))
+								{
+									console.warn('svgImageSize ignored: use original, actual or small');
+									done();
+								}
+								else
+								{
+									EditorUi.resampleSvgImages(svgRoot, imageSize, function(root, count)
+									{
+										if (count == 0)
+										{
+											console.warn('svgImageSize ignored: the SVG has no embedded bitmaps');
+										}
+
+										done();
+									});
+								}
+							};
+
+							function doSend()
+							{
+								resampleImages(send);
+							};
+
+							function send()
 							{
 								var editable = data.embedXml == '1';
+
+								// optimizeSvg '1': smaller without a visible change in
+								// browsers, with the diagram (see EditorUi.exportSvg).
+								// Checks the function as this file can be newer than
+								// app.min.js after a release.
+								if (data.optimizeSvg == '1' && typeof Graph.optimizeSvg === 'function')
+								{
+									Graph.optimizeSvg(svgRoot, data.embedCellMetadata == '1');
+								}
 
 								if (editable)
 								{
@@ -1194,7 +1527,19 @@ function render(data)
 								if (data.embedImages == '1')
 								{
 									var tmpEditor = new Editor();
-									tmpEditor.convertImages(svgRoot, doSend);
+									var converter = tmpEditor.createImageUrlConverter();
+									var imageCache = Object.create(null);
+
+									// Images that reached the deadline keep their URLs like
+									// images that fail, as each would wait for the timeout
+									// of the conversion, one after the other
+									for (var i = 0; i < stalledImages.length; i++)
+									{
+										var url = converter.convert(stalledImages[i]);
+										imageCache[url] = url;
+									}
+
+									tmpEditor.convertImages(svgRoot, doSend, imageCache, converter);
 								}
 								else
 								{
@@ -1272,9 +1617,64 @@ function render(data)
 		}
 	};
 	
-	function waitForImages(tagName, attributeName)
+	// Returns an image for the given source that decrements the wait counter
+	// once when it loads, fails or reaches the deadline of the images, as an
+	// image that never answers would hold the export forever. The export then
+	// shows it like an image that failed to load.
+	function waitForImage(src)
 	{
-		var imgs = document.body.getElementsByTagName(tagName);
+		var img = new Image();
+
+		var done = function()
+		{
+			pendingImages.delete(stop);
+			img.onload = null;
+			img.onerror = null;
+			decrementWaitCounter();
+		};
+
+		var stop = function()
+		{
+			stalledImages.push(src);
+			done();
+		};
+
+		var finished = function()
+		{
+			imageDeadline = Math.min(Date.now() + IMAGE_TIMEOUT, lastImageDeadline);
+			done();
+		};
+
+		img.onload = finished;
+		img.onerror = finished;
+		pendingImages.add(stop);
+		img.src = src;
+
+		return img;
+	};
+
+	// Ends the waits of the images that have not finished at the deadline of
+	// the images, which moves while images finish in the CLI
+	function checkImageDeadline()
+	{
+		var wait = imageDeadline - Date.now();
+
+		if (wait <= 0)
+		{
+			pendingImages.forEach(function(stop)
+			{
+				stop();
+			});
+		}
+		else if (pendingImages.size > 0)
+		{
+			window.setTimeout(checkImageDeadline, wait);
+		}
+	};
+
+	function waitForImages(tagName, attributeName, root)
+	{
+		var imgs = (root || document.body).getElementsByTagName(tagName);
 		waitCounter += imgs.length;
 
 		for (var i = 0; i < imgs.length; i++)
@@ -1284,10 +1684,7 @@ function render(data)
 			
 			if (src != null && src.length > 0 && cache[src] == null)
 			{
-				cache[src] = new Image();
-				cache[src].onload = decrementWaitCounter;
-				cache[src].onerror = decrementWaitCounter;
-				cache[src].src = src;
+				cache[src] = waitForImage(src);
 			}
 			else
 			{
@@ -1456,13 +1853,91 @@ function render(data)
 	};
 	
 	/**
+	 * Returns the CSS image of the gradient of the page background for the
+	 * given background color, or null if the page has no gradient or the
+	 * color is not the background color of the page, eg. for a transparent
+	 * or white background (see Graph.getBackgroundGradient). The colors are
+	 * resolved like the background color for fixed themes. The CSS is only
+	 * created from validated colors (see Graph.createBackgroundGradientCss).
+	 */
+	function getBackgroundGradientCss(bg)
+	{
+		var attr = xmlDoc.documentElement.getAttribute('background');
+		var themed = data.theme == 'dark' || data.theme == 'light';
+
+		if (bg != null && attr != null && typeof Graph.createBackgroundGradient === 'function' &&
+			bg == ((themed) ? mxUtils.getLightDarkColor(attr).cssText : attr))
+		{
+			var gradient = Graph.createBackgroundGradient(attr,
+				graph.backgroundGradient, graph.backgroundGradientDirection);
+
+			return (gradient != null) ? Graph.createBackgroundGradientCss(gradient, themed) : null;
+		}
+
+		return null;
+	};
+
+	/**
+	 * Returns the CSS background of the pages of the print output for the
+	 * given background color (see Graph.getPrintBackground).
+	 */
+	function getPrintBackground(bg)
+	{
+		// The background color comes from the file and is used in the background
+		// shorthand of the pages, which also loads images (see mxPrintPreview)
+		if (bg != null && typeof Graph.isSafeCssColor === 'function' &&
+			!Graph.isSafeCssColor(bg))
+		{
+			return null;
+		}
+
+		var css = getBackgroundGradientCss(bg);
+
+		return (css != null) ? css + ' ' + bg : bg;
+	};
+
+	/**
 	 * Renders the given page or all pages.
 	 */
 	function renderPage(currentPageId)
 	{
+		// The bounds of all layers of the previous page (see allLayersBounds)
+		graph.fixedGraphBounds = null;
+
 		// Configures math typesetting
 		math = xmlDoc.documentElement.getAttribute('math') == '1';
 		graph.mathEnabled = math;
+		mathUsed = mathUsed || math;
+
+		// Excludes the graph container from typesetting if the page disables
+		// math as renderMath below typesets the whole document. The container
+		// is reused for all pages and holds the output of image exports (pages
+		// in the print output are handled in addGraphFragment). Otherwise math
+		// delimiters in labels are typeset and escapes such as \\ and \$ are
+		// replaced, unlike in the editor.
+		if (math)
+		{
+			graph.container.classList.remove('geDisableMathJax');
+		}
+		else
+		{
+			graph.container.classList.add('geDisableMathJax');
+		}
+
+		// Sets the drawing scale of the measure placeholders (the model is
+		// decoded directly, without Editor.readGraphState)
+		if (typeof graph.setMeasureScale === 'function')
+		{
+			graph.setMeasureScale(xmlDoc.documentElement.getAttribute('measureScale'));
+		}
+
+		// Sets the validated gradient of the page background (see
+		// getBackgroundGradientCss)
+		if (typeof graph.setBackgroundGradient === 'function')
+		{
+			graph.setBackgroundGradient(xmlDoc.documentElement.getAttribute('backgroundGradient'),
+				xmlDoc.documentElement.getAttribute('backgroundGradientDirection'));
+		}
 
 		// Sets grid size
 		var gs = xmlDoc.documentElement.getAttribute('gridSize');
@@ -1504,25 +1979,29 @@ function render(data)
 		// labels are only typeset later (see renderMath below), so the bounds
 		// computed in this function would otherwise reflect the much wider source
 		// text and crop the export with excessive margins. render() waits for
-		// MathJax to load and warms up the required TeX packages/fonts before
-		// reaching this point (see the math gate at the top of render), so this
-		// synchronous typeset succeeds; refresh the bounds from it.
-		// [jgraph/drawio#5564]
-		if (Editor.mathOutputSize && graph.mathEnabled &&
-			typeof MathJax !== 'undefined' && typeof MathJax.typeset === 'function')
+		// MathJax to load before reaching this point (see the math gate at the
+		// top of render), and typesetting is synchronous, so refresh the bounds
+		// from this typeset. [jgraph/drawio#5564]
+		var typesetMath = function()
 		{
-			try
+			if (Editor.mathOutputSize && graph.mathEnabled &&
+				typeof DrawioMathJax !== 'undefined' && typeof DrawioMathJax.typeset === 'function')
 			{
-				MathJax.typeset([graph.container]);
-			}
-			catch (e)
-			{
-				// A package/font may still be loading; bounds fall back to source
-				// size and renderMath below typesets the final output correctly.
-			}
+				try
+				{
+					DrawioMathJax.typeset([graph.container]);
+				}
+				catch (e)
+				{
+					// Bounds fall back to the source size and renderMath below
+					// typesets the final output
+				}
 
-			graph.refreshMathBounds();
-		}
+				graph.refreshMathBounds();
+			}
+		};
+
+		typesetMath();
 
 		var bg;
 
@@ -1534,7 +2013,7 @@ function render(data)
 			}
 			else
 			{
-				bg = xmlDoc.documentElement.getAttribute('background');
+				bg = parseBackground(xmlDoc.documentElement.getAttribute('background'));
 
 				if (bg == 'none' || !bg)
 				{
@@ -1551,8 +2030,11 @@ function render(data)
 		}
 		else
 		{
-			// Loads background color
-			bg = xmlDoc.documentElement.getAttribute('background');
+			// Loads background color. An explicit transparent background
+			// (data.bg == 'none') overrides the diagram background as in
+			// the SVG and PDF paths [jgraph/drawio-desktop#1905]
+			bg = (data.bg == mxConstants.NONE) ? null :
+				parseBackground(xmlDoc.documentElement.getAttribute('background'));
 
 			// Normalizes values for transparent backgrounds
 			if (bg == 'none' || bg == '')
@@ -1587,6 +2069,18 @@ function render(data)
 			if (bg != null)
 			{
 				document.body.style.backgroundColor = bg;
+
+				// Adds the gradient of the page background over the captured
+				// viewport, which has the size of the output
+				var gradientCss = getBackgroundGradientCss(bg);
+
+				if (gradientCss != null)
+				{
+					document.body.style.backgroundImage = gradientCss;
+					document.body.style.backgroundAttachment = 'fixed';
+					document.body.style.backgroundRepeat = 'no-repeat';
+					document.body.style.backgroundSize = '100% 100%';
+				}
 			}
 		}
 		
@@ -1623,6 +2117,34 @@ function render(data)
 			}
 		}
 
+		// Handle layers shown or hidden only in the window of the export
+		// (see EditorUi.getLayerVisibilityMap). Only booleans of own keys are
+		// used, as the IDs come from the request.
+		if (extras != null && extras.layerVisibility != null &&
+			typeof extras.layerVisibility === 'object')
+		{
+			var ownValue = function(obj, key)
+			{
+				return (obj != null && typeof obj === 'object' &&
+					Object.prototype.hasOwnProperty.call(obj, key)) ? obj[key] : null;
+			};
+
+			var pageLayers = ownValue(extras.layerVisibility, currentPageId) ||
+				ownValue(extras.layerVisibility, 0);
+			var layerCount = model.getChildCount(model.root);
+
+			for (var i = 0; i < layerCount && pageLayers != null; i++)
+			{
+				var layer = model.getChildAt(model.root, i);
+				var visible = ownValue(pageLayers, layer.getId());
+
+				if (typeof visible === 'boolean')
+				{
+					model.setVisible(layer, visible);
+				}
+			}
+		}
+
 		// Handle hidden tags
 		if (extras != null && extras.hiddenTags != null)
 		{
@@ -1639,6 +2161,26 @@ function render(data)
 			}
 		}
 
+		// Shows, hides and styles the cells of this page as the window of the
+		// export showed them, in the view only (the graph is reused for all
+		// pages, and the decoded page has new cells)
+		graph.cellViewVisibility = null;
+		graph.cellViewStyles = null;
+		applyCellViewState(graph, (extras != null) ? extras.cellViewState : null, currentPageId);
+
+		// Keeps the bounds of all layers of the page while only some layers
+		// are shown, so that the images of different layers have the same
+		// size and line up (--size page included, as the pages under all
+		// layers are used). An app.min.js from before the option ignores it.
+		// The labels of the layers that the export shows or hides above and
+		// of the layers that are shown for the measure are drawn after the
+		// typeset above, so they are typeset again for the measure.
+		if (extras != null && extras.allLayersBounds == true &&
+			typeof graph.getAllLayersBounds === 'function')
+		{
+			graph.fixedGraphBounds = graph.getAllLayersBounds(typesetMath);
+		}
+
 		// Sets initial value for PDF page background
 		var gb = graph.getGraphBounds();
 		graph.pdfPageVisible = false;
@@ -1649,6 +2191,9 @@ function render(data)
 		var imagePageVisible = data.exportType == 'page' && !data.print &&
 			(data.format == 'png' || data.format == 'jpg' ||
 			data.format == 'jpeg' || data.format == 'svg');
+
+		// Page format with the page scale applied for the print output below
+		var printPageFormat = null;
 
 		// Handles PDF output where the output should match the page format if the page is visible
 		if (data.print || data.format == 'pdf' || imagePageVisible)
@@ -1675,13 +2220,16 @@ function render(data)
 			// (the pages are rendered larger and shrunk to the paper size by the
 			// print scale factor), while image output uses the page size as shown
 			// in the editor, which getPageSize below derives from the unchanged
-			// page format
+			// page format. The page scale is applied to a copy of the page format
+			// without rounding, as in EditorUi.print, so that the printed page
+			// grid stays aligned with the page breaks on the canvas for fractional
+			// page formats and getPageSize does not apply the page scale twice
 			if (!imagePageVisible)
 			{
-				var pf = graph.pageFormat;
+				var pf = mxRectangle.fromRectangle(graph.pageFormat);
 				var temp = data.reqScale;
-				pf.width = Math.ceil(pf.width * graph.pageScale);
-				pf.height = Math.ceil(pf.height * graph.pageScale);
+				pf.width = pf.width * graph.pageScale;
+				pf.height = pf.height * graph.pageScale;
 				var scale = 1;
 
 				if (data.fit == '1' && data.sheetsAcross != null && data.sheetsDown != null)
@@ -1703,8 +2251,18 @@ function render(data)
 					scale = !isNaN(temp) ? temp : 1;
 				}
 
+				// Fits the diagram to the given size, in the units of the page
+				// format. The page is cropped to it below, with the 1 pixel
+				// that crop adds, so that the page has the given size.
+				if (data.w > 0 || data.h > 0)
+				{
+					scale = Math.min((data.w > 0) ? data.w / (gb.width + 1) : Infinity,
+						(data.h > 0) ? data.h / (gb.height + 1) : Infinity);
+				}
+
 				// Applies print scale
 				data.scale = scale * printScale;
+				printPageFormat = pf;
 			}
 
 			graph.getPageSize = function()
@@ -1713,32 +2271,6 @@ function render(data)
 					this.pageFormat.height * this.pageScale);
 			};
 			
-			graph.getPageLayout = function()
-			{
-				var size = this.getPageSize();
-				var bounds = this.getGraphBounds();
-
-				if (bounds.width == 0 || bounds.height == 0)
-				{
-					return new mxRectangle(0, 0, 1, 1);
-				}
-				else
-				{
-					// Computes untransformed graph bounds
-					var x = Math.ceil(bounds.x / this.view.scale - this.view.translate.x);
-					var y = Math.ceil(bounds.y / this.view.scale - this.view.translate.y);
-					var w = Math.floor(bounds.width / this.view.scale);
-					var h = Math.floor(bounds.height / this.view.scale);
-					
-					var x0 = Math.floor(x / size.width);
-					var y0 = Math.floor(y / size.height);
-					var w0 = Math.ceil((x + w) / size.width) - x0;
-					var h0 = Math.ceil((y + h) / size.height) - y0;
-					
-					return new mxRectangle(x0, y0, w0, h0);
-				}
-			};
-
 			// Fits the number of background pages to the graph
 			graph.view.getBackgroundPageBounds = function()
 			{
@@ -1751,13 +2283,6 @@ function render(data)
 					this.scale * layout.width * page.width,
 					this.scale * layout.height * page.height);
 			};
-		}
-
-		// Disables page-based layout when width/height is specified
-		// to scale diagram to fit the given dimensions
-		if (graph.pdfPageVisible && (data.w > 0 || data.h > 0))
-		{
-			graph.pdfPageVisible = false;
 		}
 
 		if (!graph.pdfPageVisible)
@@ -1823,11 +2348,14 @@ function render(data)
 						GOOGLE_APPS_MAX_AREA = GOOGLE_SHEET_MAX_AREA;
 					}
 					
-					//The image cannot exceed 25 MP to be included in Google Apps
-					if (b.width * s * b.height * s > GOOGLE_APPS_MAX_AREA)
+					//The image cannot exceed 25 MP to be included in Google Apps, including the border
+					var bw = b.width + 2 * data.border;
+					var bh = b.height + 2 * data.border;
+
+					if (bw * s * bh * s > GOOGLE_APPS_MAX_AREA)
 					{
 						//Subtracting 0.01 to prevent any other rounding that can make slightly over 25 MP 
-						s = Math.sqrt(GOOGLE_APPS_MAX_AREA / (b.width * b.height)) - 0.01;
+						s = Math.sqrt(GOOGLE_APPS_MAX_AREA / (bw * bh)) - 0.01;
 					}
 				}
 				
@@ -1856,8 +2384,12 @@ function render(data)
 		// Gets the diagram bounds and sets the document size
 		bounds = (graph.pdfPageVisible || imagePageVisible) ?
 			graph.view.getBackgroundPageBounds() : graph.getGraphBounds();
-		bounds.width = Math.ceil(bounds.width + data.border) + 1; //The 1 extra pixels to prevent cutting the cells on the edges when crop is enabled
-		bounds.height = Math.ceil(bounds.height + data.border) + 1; //The 1 extra pixels to prevent starting a new page. TODO Not working in every case
+
+		// Right and bottom border, as wide as the left and top one: scaled with
+		// the diagram, except when it is fitted to a given width or height
+		var endBorder = (data.w > 0 || data.h > 0) ? data.border : data.border * graph.view.scale;
+		bounds.width = Math.ceil(bounds.width + endBorder) + 1; //The 1 extra pixels to prevent cutting the cells on the edges when crop is enabled
+		bounds.height = Math.ceil(bounds.height + endBorder) + 1; //The 1 extra pixels to prevent starting a new page. TODO Not working in every case
 		
 		// Print to pdf fails for 1x1 pages
 		if (bounds.width <= 1 && bounds.height <= 1)
@@ -1871,20 +2403,32 @@ function render(data)
 		// Converts the graph to a vertical sequence of pages for PDF export
 		if (graph.pdfPageVisible)
 		{
-			var pf = graph.pageFormat || mxConstants.PAGE_FORMAT_A4_PORTRAIT;
+			var pf = (printPageFormat != null) ? printPageFormat : mxRectangle.fromRectangle(
+				graph.pageFormat || mxConstants.PAGE_FORMAT_A4_PORTRAIT);
 			var scale = (data.print || data.format == 'pdf') ? data.scale : 1 / graph.pageScale;
+			var sized = data.w > 0 || data.h > 0;
+			var crop = data.crop == '1' || sized;
 			var autoOrigin = ((data.print || data.format == 'pdf') && data.fit == '1') ||
-				data.crop == '1' || xmlDoc.documentElement.getAttribute('page') != '1';
+				crop || xmlDoc.documentElement.getAttribute('page') != '1';
 			var border = 0;
 
 			// Negative coordinates are cropped or shifted if page visible
 			var x0 = 0;
 			var y0 = 0;
 	
-			if (data.crop == '1')
+			if (crop)
 			{
-				pf.width = (gb.width + 1.5) * scale;
-				pf.height = (gb.height + 1.5) * scale;
+				pf.width = (gb.width + 1) * scale;
+				pf.height = (gb.height + 1) * scale;
+
+				// The CSS of a page has whole units (0.01 in), and a side that
+				// is rounded down shrinks the diagram on thin pages. The given
+				// side is a whole unit up to the error of the division above.
+				if (sized)
+				{
+					pf.width = Math.ceil(pf.width - 1e-6);
+					pf.height = Math.ceil(pf.height - 1e-6);
+				}
 			}
 
 			// Starts at first visible page
@@ -1929,9 +2473,13 @@ function render(data)
 				preview = new mxPrintPreview(graph, scale, pf, border, x0, y0);
 				preview.printBackgroundImage = true;
 				preview.autoOrigin = autoOrigin;
-				preview.backgroundColor = bg;
+				preview.backgroundColor = getPrintBackground(bg);
+
+				// Each page has one output page, and the clip ends 0.5 / scale
+				// before its end, which loses cells at small scales
+				preview.clipping = !sized;
 				preview.pageMargin = (data.pageMargin != null) ?
-					parseInt(data.pageMargin) : ((data.crop == '1') ?
+					parseInt(data.pageMargin) : ((crop) ?
 						0 : preview.pageMargin);
 				
 				// Replaces background images with SVG subtrees
@@ -1947,7 +2495,9 @@ function render(data)
 
 						graph.disableSvgLinks(img.node, function(link)
 						{
-							link.setAttribute('href', 'javascript:void(0)');		
+							// An invalid URL adds no link annotation to PDFs, unlike javascript:
+							// and empty links, and keeps the style of the link, unlike no href
+							link.setAttribute('href', 'https://');
 						});
 					}
 				};
@@ -1958,6 +2508,15 @@ function render(data)
 				preview.addGraphFragment = function(dx, dy, scale, pageNumber, div, clip)
 				{
 					previewAddGraphFragment.apply(this, arguments);
+
+					// The diagram fills the page of the given size. The viewBox of
+					// the preview is 2 units larger than the page for the pages
+					// that follow, which would shrink the diagram on thin pages.
+					if (sized)
+					{
+						div.getElementsByTagName('svg')[0].setAttribute('viewBox',
+							'0 0 ' + (clip.width - 1) + ' ' + (clip.height - 1));
+					}
 
 					// Disables math rendering in graph
 					if (!graph.mathEnabled)
@@ -1990,7 +2549,7 @@ function render(data)
 				preview.gridColor = gridColor;
 				preview.gridSize = graph.gridSize;
 				preview.gridSteps = graph.view.gridSteps;
-				preview.backgroundColor = bg;
+				preview.backgroundColor = getPrintBackground(bg);
 				preview.autoOrigin = autoOrigin; 
 				preview.appendGraph(graph, scale, x0, y0, null, null, anchorId, pf);
 			}
@@ -2033,6 +2592,44 @@ function render(data)
 		}
 	};
 	
+	/**
+	 * Implements %page%, %pagenumber% and %pagecount% placeholders, also for
+	 * files without pages. Exports from the app send the name, number and
+	 * count of the current page in the file, the CLI sends none
+	 * [jgraph/drawio-desktop#2601]
+	 */
+	var graphGetGlobalVariable = graph.getGlobalVariable;
+	
+	graph.getGlobalVariable = function(name)
+	{
+		if (name == 'page' || name == 'pagenumber' || name == 'pagecount')
+		{
+			var pages = (diagrams != null) ? diagrams.length : 0;
+			var val = graphGetGlobalVariable.apply(this, arguments);
+
+			// Files without pages and the page count use the variables of the
+			// request, as does the page number of an export of the current
+			// page from the app, which has only that page
+			if (val != null && (pages == 0 || name == 'pagecount' ||
+				(name == 'pagenumber' && pages == 1 &&
+				graphGetGlobalVariable.call(this, 'pagecount') > 1)))
+			{
+				return val;
+			}
+			else if (name == 'page')
+			{
+				return (pages == 0) ? 'Page-1' :
+					(diagrams[from].getAttribute('name') || ('Page-' + (from + 1)));
+			}
+			else
+			{
+				return (name == 'pagenumber') ? from + 1 : Math.max(1, pages);
+			}
+		}
+		
+		return graphGetGlobalVariable.apply(this, arguments);
+	};
+
 	if (diagrams != null && diagrams.length > 0)
 	{
 		var to = diagrams.length - 1;
@@ -2063,50 +2660,119 @@ function render(data)
 			}
 		}
 		
-		/**
-		 * Implements %page% and %pagenumber% placeholders
-		 */
-		var graphGetGlobalVariable = graph.getGlobalVariable;
-		
-		graph.getGlobalVariable = function(name)
+		waitCounter += to - from + 1;
+
+		// Exports all pages into one SVG with a view for each page. Checks the
+		// function as this file can be newer than app.min.js after a release.
+		if (data.format == 'svg' && data.allPages == '1' &&
+			typeof Graph.createSvgWithViews === 'function')
 		{
-			if (name == 'page')
+			svgPages = [];
+		}
+
+		// Renders the page with the given index into the graph
+		var renderDiagram = function(i)
+		{
+			if (pageId == null)
 			{
-				return (diagrams == null) ? 'Page-1' :
-					(diagrams[from].getAttribute('name') || ('Page-' + (from + 1)));
+				pageId = diagrams[i].getAttribute('id');
 			}
-			else if (name == 'pagenumber')
+
+			xmlDoc = Editor.parseDiagramNode(diagrams[i]);
+
+			if (xmlDoc != null)
 			{
-				return from + 1;
+				xmlDoc = xmlDoc.ownerDocument;
 			}
-			
-			return graphGetGlobalVariable.apply(this, arguments);
+
+			graph.getModel().clear();
+			from = i;
+			renderPage(diagrams[i].getAttribute('id'));
 		};
 
-		waitCounter += to - from + 1;
-		
-		for (var i = from; i <= to; i++) 
+		// Takes the SVG of each page once the outlines of its images are traced,
+		// one page after the other. getSvg typesets the labels of a page with
+		// math, which decrements the wait counter (see Editor.onMathJaxDone).
+		// The pages share one deadline for the traces, as the next page waits
+		// again for a trace that the timeout of the previous page stopped.
+		var outlineDeadline = Date.now() + OUTLINE_TIMEOUT;
+
+		// Renders the page with the given index and returns true if its SVG is
+		// taken later, when its outlines are traced, and the next pages are
+		// rendered after that (see renderSvgPages)
+		var renderSvgPage = function(i)
 		{
+			var pending = true;
+			var later = false;
+
+			var next = function()
+			{
+				pending = false;
+
+				if (diagrams[i] != null)
+				{
+					if (graph.mathEnabled)
+					{
+						waitCounter++;
+					}
+
+					svgPages.push({svg: getSvg(), id: diagrams[i].getAttribute('id'),
+						name: diagrams[i].getAttribute('name')});
+				}
+
+				decrementWaitCounter();
+
+				if (later)
+				{
+					renderSvgPages(i + 1);
+				}
+			};
+
 			if (diagrams[i] != null)
 			{
-				if (pageId == null)
-				{
-					pageId = diagrams[i].getAttribute('id');
-				}
-				
-				xmlDoc = Editor.parseDiagramNode(diagrams[i]);
-				
-				if (xmlDoc != null)
-				{
-					xmlDoc = xmlDoc.ownerDocument;
-				}
-
-				graph.getModel().clear();
-				from = i;
-				renderPage(diagrams[i].getAttribute('id'));
+				renderDiagram(i);
 			}
 
-			decrementWaitCounter();
+			if (typeof graph.waitForOutlines === 'function')
+			{
+				graph.waitForOutlines(next, Math.max(0, outlineDeadline - Date.now()));
+			}
+			else
+			{
+				next();
+			}
+
+			later = pending;
+
+			return later;
+		};
+
+		// Renders the pages from the given index in a loop while their SVGs are
+		// taken at once, as a call from next would nest once for each page and
+		// overflow the stack for thousands of pages
+		var renderSvgPages = function(i)
+		{
+			while (i <= to && !renderSvgPage(i))
+			{
+				i++;
+			}
+		};
+
+		if (svgPages != null)
+		{
+			renderSvgPages(from);
+		}
+		else
+		{
+			for (var i = from; i <= to; i++)
+			{
+				if (diagrams[i] != null)
+				{
+					renderDiagram(i);
+				}
+
+				decrementWaitCounter();
+			}
 		}
 	}
 	else
@@ -2144,11 +2810,42 @@ function render(data)
 		graph.container.parentNode.removeChild(graph.container);
 	}
 
-	// Includes images in SVG and HTML labels
+	// Includes images in SVG and HTML labels. All images share one deadline, so
+	// that a page with many images that do not answer waits only once (see
+	// IMAGE_TIMEOUT).
+	var imageDeadline = Date.now() + IMAGE_TIMEOUT;
+	var lastImageDeadline = (mxIsElectron) ? Date.now() + MAX_IMAGE_TIMEOUT : imageDeadline;
 	waitForImages('image', 'xlink:href');
 	waitForImages('img', 'src');
-	renderMath(document.body);
-	
+
+	// The document has only the last page of an SVG of all pages, and the images
+	// of the other pages are only needed if they are embedded
+	if (svgPages != null && data.embedImages == '1')
+	{
+		for (var i = 0; i < svgPages.length; i++)
+		{
+			waitForImages('image', 'xlink:href', svgPages[i].svg);
+			waitForImages('img', 'src', svgPages[i].svg);
+		}
+	}
+
+	checkImageDeadline();
+
+	// Skips typesetting if no page enables math so that the export does
+	// not process any labels and does not wait for MathJax to load
+	if (mathUsed)
+	{
+		renderMath(document.body);
+	}
+
+	// Waits for the outlines of images that the first pass did not trace
+	// (see getOutlinePages), eg. of images that depend on the theme
+	if (typeof graph.waitForOutlines === 'function')
+	{
+		waitCounter++;
+		graph.waitForOutlines(decrementWaitCounter, OUTLINE_TIMEOUT);
+	}
+
 	// Invokes callback
 	decrementWaitCounter();
 	

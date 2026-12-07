@@ -104,6 +104,17 @@ mxShapePidFan.prototype.foreground = function(c, x, y, w, h)
 
 mxCellRenderer.registerShape(mxShapePidFan.prototype.cst.SHAPE_FAN, mxShapePidFan);
 
+mxShapePidFan.prototype.constraints = [
+	new mxConnectionConstraint(new mxPoint(0.5, 0), false),
+	new mxConnectionConstraint(new mxPoint(0.5, 1), false),
+	new mxConnectionConstraint(new mxPoint(0, 0.5), false),
+	new mxConnectionConstraint(new mxPoint(1, 0.5), false),
+	new mxConnectionConstraint(new mxPoint(0.854, 0.146), false),
+	new mxConnectionConstraint(new mxPoint(0.854, 0.854), false),
+	new mxConnectionConstraint(new mxPoint(0.146, 0.854), false),
+	new mxConnectionConstraint(new mxPoint(0.146, 0.146), false)
+];
+
 //**********************************************************************************************************************************************************
 //Column
 //**********************************************************************************************************************************************************
@@ -152,6 +163,13 @@ mxShapePidColumn.prototype.customProperties = [
 ];
 
 /**
+ * Variable: maxRows
+ *
+ * Maximum number of rows of the fill. Default is 1000.
+ */
+mxShapePidColumn.prototype.maxRows = 1000;
+
+/**
  * Function: paintVertexShape
  * 
  * Paints the vertex shape.
@@ -190,7 +208,7 @@ mxShapePidColumn.prototype.foreground = function(c, x, y, w, h)
 
 		c.begin();
 
-		for (var i = 0; i <= range - step; i += step)
+		for (var i = 0, n = 0; i <= range - step && n < this.maxRows; i += step, n++)
 		{
 			c.moveTo(0, i + off + step * 0.1);
 			c.lineTo(w, i + off + step * 0.1);
@@ -214,7 +232,7 @@ mxShapePidColumn.prototype.foreground = function(c, x, y, w, h)
 		c.setDashed(true);
 		c.begin();
 
-		for (var i = 0; i <= range; i += step)
+		for (var i = 0, n = 0; i <= range && n < this.maxRows; i += step, n++)
 		{
 			c.moveTo(0, i + off);
 			c.lineTo(w, i + off);
@@ -255,7 +273,7 @@ mxShapePidColumn.prototype.foreground = function(c, x, y, w, h)
 
 		var counter = 0;
 
-		for (var i = off + stepY * 0.5; i < range + off - dot; i += stepY)
+		for (var i = off + stepY * 0.5; i < range + off - dot && counter < this.maxRows; i += stepY)
 		{
 			var startJ = stepX;
 			odd = counter % 2;
@@ -294,7 +312,7 @@ mxShapePidColumn.prototype.foreground = function(c, x, y, w, h)
 
 		c.begin();
 
-		for (var i = off + stepY * 0.5; i < range + off; i += stepY)
+		for (var i = off + stepY * 0.5; i < range + off && counter < this.maxRows; i += stepY)
 		{
 			odd = counter % 2;
 
@@ -346,7 +364,7 @@ mxShapePidColumn.prototype.foreground = function(c, x, y, w, h)
 		
 		c.begin();
 
-		for (var i = off + stepY * 0.5; i < range + off; i += stepY)
+		for (var i = off + stepY * 0.5, n = 0; i < range + off && n < this.maxRows; i += stepY, n++)
 		{
 				c.moveTo(0, i);
 				c.lineTo(w * 0.4, i);
@@ -377,7 +395,7 @@ mxShapePidColumn.prototype.foreground = function(c, x, y, w, h)
 		var dashed = mxUtils.getValue(this.style, mxConstants.STYLE_DASHED, 0);
 
 
-		for (var i = 0; i <= range - step; i += step)
+		for (var i = 0, n = 0; i <= range - step && n < this.maxRows; i += step, n++)
 		{
 			c.setDashed(true);
 			
@@ -423,6 +441,38 @@ mxShapePidColumn.prototype.foreground = function(c, x, y, w, h)
 
 mxCellRenderer.registerShape(mxShapePidColumn.prototype.cst.SHAPE_COLUMN, mxShapePidColumn);
 
+/**
+ * Apex of the heads, middle of the sides and the places where the heads (15 px) meet the sides.
+ */
+mxShapePidColumn.prototype.constraints = [
+	new mxConnectionConstraint(new mxPoint(0.5, 0), false),
+	new mxConnectionConstraint(new mxPoint(0.5, 1), false),
+	new mxConnectionConstraint(new mxPoint(0, 0.5), false),
+	new mxConnectionConstraint(new mxPoint(1, 0.5), false),
+	new mxConnectionConstraint(new mxPoint(1, 0), false, null, 0, 15),
+	new mxConnectionConstraint(new mxPoint(1, 1), false, null, 0, -15),
+	new mxConnectionConstraint(new mxPoint(0, 1), false, null, 0, -15),
+	new mxConnectionConstraint(new mxPoint(0, 0), false, null, 0, 15)
+];
+
+/**
+ * The painter draws the column at least 30 high (its two heads), so below that
+ * height the points are the apexes and the places where the heads meet, as
+ * offsets from the top.
+ */
+mxShapePidColumn.prototype.getConstraints = function(style, w, h)
+{
+	if (h >= 30)
+	{
+		return this.constraints;
+	}
+
+	return [new mxConnectionConstraint(new mxPoint(0.5, 0), false),
+		new mxConnectionConstraint(new mxPoint(0.5, 0), false, null, 0, 30),
+		new mxConnectionConstraint(new mxPoint(0, 0), false, null, 0, 15),
+		new mxConnectionConstraint(new mxPoint(1, 0), false, null, 0, 15)];
+};
+
 //**********************************************************************************************************************************************************
 //Conveyor
 //**********************************************************************************************************************************************************
@@ -446,6 +496,13 @@ mxUtils.extend(mxShapePidConveyor, mxShape);
 mxShapePidConveyor.prototype.cst = {
 		SHAPE_CONVEYOR : 'mxgraph.pid2misc.conveyor'
 };
+
+/**
+ * Variable: maxHolders
+ *
+ * Maximum number of holders. Default is 1000.
+ */
+mxShapePidConveyor.prototype.maxHolders = 1000;
 
 /**
  * Function: paintVertexShape
@@ -484,7 +541,7 @@ mxShapePidConveyor.prototype.background = function(c, x, y, w, h)
 	var startX = wheelSize * 0.9;
 	var step = wheelSize * 0.7;
 
-	for (var i = 0; i < dist; i = i + step)
+	for (var i = 0, n = 0; i < dist && n < this.maxHolders; i = i + step, n++)
 	{
 		c.rect(startX + i, 0, wheelSize * 0.2, wheelSize * 0.1);
 		c.fillAndStroke();
@@ -495,3 +552,36 @@ mxShapePidConveyor.prototype.background = function(c, x, y, w, h)
 };
 
 mxCellRenderer.registerShape(mxShapePidConveyor.prototype.cst.SHAPE_CONVEYOR, mxShapePidConveyor);
+
+/**
+ * Top and bottom of the belt and the outer sides of the wheels. The wheels are min(h, w / 2)
+ * high, so the points follow resizes that keep the height at most half the width.
+ */
+mxShapePidConveyor.prototype.getConstraints = function(style, w, h)
+{
+	var r = (h > 0) ? Math.min(1, w * 0.5 / h) : 1;
+
+	if (!isFinite(r) || r < 0)
+	{
+		r = 1;
+	}
+
+	return [new mxConnectionConstraint(new mxPoint(0.5, 0), false),
+		new mxConnectionConstraint(new mxPoint(0.5, r), false),
+		new mxConnectionConstraint(new mxPoint(0, r * 0.5), false),
+		new mxConnectionConstraint(new mxPoint(1, r * 0.5), false)];
+};
+
+//**********************************************************************************************************************************************************
+//Snap points
+//**********************************************************************************************************************************************************
+// The fan, the column and the conveyor had no connection points when floating ends could first snap to
+// connection points (snapToPoint=1), so these ends do not snap to the points
+// above (see mxShape.getSnapConstraints in js/grapheditor/Graph.js)
+mxUtils.forEach([mxShapePidFan, mxShapePidColumn, mxShapePidConveyor], function(shape)
+{
+	shape.prototype.getSnapConstraints = function(style, w, h)
+	{
+		return [];
+	};
+});
