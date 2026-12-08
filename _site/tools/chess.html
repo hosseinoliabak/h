@@ -1032,6 +1032,9 @@ img.drag-ghost { position:fixed; pointer-events:none; z-index:1000; opacity:.9; 
   width:34px; height:34px; border:1.5px solid #e0e0e0; border-radius:7px; cursor:pointer; padding:2px;
   background:transparent; font-size:16px;
 }
+/* a touch drag from the palette would otherwise pan the page, and the browser
+   cancels the drag as soon as it starts panning */
+.ana-pal img { touch-action:none; user-select:none; -webkit-user-select:none; }
 .ana-pal .sel { border-color:var(--site-accent); box-shadow:0 0 0 2px var(--site-accent-ring); }
 /* coach reasoning, under the board */
 .why-box { border:1.5px solid #e0e0e0; border-radius:10px; padding:13px 16px; margin-top:18px; background:var(--bs-body-bg,#fff); }
@@ -4370,7 +4373,30 @@ function squareUnder(e) {
   const cell = el && el.closest ? el.closest('#board .sq') : null;
   return cell ? cell.dataset.sq : null;
 }
+/* A drag ends with pointerup, but the release does not always arrive. The browser
+   cancels a touch drag that turns into a pan, a context menu takes the release of a
+   right-click or Mac Ctrl-click, and switching windows mid-drag loses it too. A drag
+   left open kept its ghost glued to the pointer and dropped the piece on the next
+   click, so every such ending puts the piece back where it was. */
+let palDrag = null;   // drag from the setup palette, see buildAnaPal()
+function cancelDrags() {
+  if (palDrag) {
+    if (palDrag.ghost) palDrag.ghost.remove();
+    palDrag = null;
+  }
+  if (setupDrag) {
+    const d = setupDrag; setupDrag = null;
+    if (d.ghost) d.ghost.remove();
+    if (d.moved) renderBoard();   // restores the faded piece, which never left its square
+  }
+  endDrag();
+}
+window.addEventListener('blur', cancelDrags);
+document.addEventListener('contextmenu', cancelDrags);   // Mac Ctrl-click is button 0, so this catches it
+boardEl.addEventListener('lostpointercapture', () => { if (setupDrag || dragState) cancelDrags(); });
 boardEl.addEventListener('pointerdown', e => {
+  if (e.button !== 0) return;   // only the primary button drags; touch and pen report 0
+  cancelDrags();                 // a drag whose release never arrived
   if (anaSetup) {
     const cell = e.target.closest('.sq'); if (!cell) return;
     e.preventDefault();
@@ -4484,14 +4510,7 @@ boardEl.addEventListener('pointerup', e => {
   const to = cell.dataset.sq;
   if (to !== from) tryPropose(from, to);
 });
-boardEl.addEventListener('pointercancel', () => {
-  if (setupDrag) {
-    if (setupDrag.ghost) setupDrag.ghost.remove();
-    setupDrag = null;
-    renderBoard();
-  }
-  endDrag();
-});
+boardEl.addEventListener('pointercancel', cancelDrags);
 
 function tryPropose(from, to) {
   const all = game.moves({ square: from, verbose: true });
@@ -8319,41 +8338,50 @@ function buildAnaPal() {
     img.src = PIECE_SRC({ color: pc[0], type: pc[1] });
     img.dataset.pc = pc;
     img.draggable = false;
-    /* click selects the piece; dragging drops it straight onto a square */
-    img.onpointerdown = e => {
+    /* click selects the piece; dragging drops it straight onto a square. The image
+       captures the pointer, so the release, a browser cancel, and a lost capture all
+       come back to it (see cancelDrags) */
+    img.addEventListener('pointerdown', e => {
+      if (e.button !== 0) return;   // a right-click opens a context menu, which takes the release
       e.preventDefault();
+      cancelDrags();
       anaPalPick = pc; mark(pc);
-      const drag = { ghost: null, startX: e.clientX, startY: e.clientY, moved: false };
-      const move = ev => {
-        if (!drag.moved && Math.hypot(ev.clientX - drag.startX, ev.clientY - drag.startY) > 6) {
-          drag.moved = true;
-          drag.ghost = setupGhost(img.src, ev.clientX, ev.clientY);
-        }
-        if (drag.ghost) {
-          const s = parseFloat(drag.ghost.style.width);
-          drag.ghost.style.left = (ev.clientX - s / 2) + 'px';
-          drag.ghost.style.top = (ev.clientY - s / 2) + 'px';
-        }
-      };
-      const up = ev => {
-        document.removeEventListener('pointermove', move);
-        document.removeEventListener('pointerup', up);
-        if (drag.ghost) drag.ghost.remove();
-        if (!drag.moved || !anaSetup) return;
-        const to = squareUnder(ev);
-        if (!to) return;
-        if (pc[1] === 'p' && (to[1] === '1' || to[1] === '8')) {
-          $('anaSetupNote').textContent = 'Pawns cannot stand on the first or last rank.';
-          return;
-        }
-        game.remove(to);
-        if (!game.put({ type: pc[1], color: pc[0] }, to))
-          $('anaSetupNote').textContent = 'Could not place that piece there (one king per side).';
-        renderBoard();
-      };
-      document.addEventListener('pointermove', move);
-      document.addEventListener('pointerup', up);
-    };
+      palDrag = { pc, img, id: e.pointerId, ghost: null, startX: e.clientX, startY: e.clientY, moved: false };
+      img.setPointerCapture(e.pointerId);
+    });
+    img.addEventListener('pointermove', ev => {
+      const drag = palDrag;
+      if (!drag || drag.img !== img || drag.id !== ev.pointerId) return;
+      if (!drag.moved && Math.hypot(ev.clientX - drag.startX, ev.clientY - drag.startY) > 6) {
+        drag.moved = true;
+        drag.ghost = setupGhost(img.src, ev.clientX, ev.clientY);
+      }
+      if (drag.ghost) {
+        const s = parseFloat(drag.ghost.style.width);
+        drag.ghost.style.left = (ev.clientX - s / 2) + 'px';
+        drag.ghost.style.top = (ev.clientY - s / 2) + 'px';
+      }
+    });
+    img.addEventListener('pointerup', ev => {
+      const drag = palDrag;
+      if (!drag || drag.img !== img || drag.id !== ev.pointerId) return;
+      palDrag = null;
+      if (drag.ghost) drag.ghost.remove();
+      if (!drag.moved || !anaSetup) return;
+      const to = squareUnder(ev);
+      if (!to) return;
+      if (pc[1] === 'p' && (to[1] === '1' || to[1] === '8')) {
+        $('anaSetupNote').textContent = 'Pawns cannot stand on the first or last rank.';
+        return;
+      }
+      game.remove(to);
+      if (!game.put({ type: pc[1], color: pc[0] }, to))
+        $('anaSetupNote').textContent = 'Could not place that piece there (one king per side).';
+      renderBoard();
+    });
+    const drop = ev => { if (palDrag && palDrag.img === img && palDrag.id === ev.pointerId) cancelDrags(); };
+    img.addEventListener('pointercancel', drop);
+    img.addEventListener('lostpointercapture', drop);
     pal.appendChild(img);
   }
   const del = document.createElement('button');
