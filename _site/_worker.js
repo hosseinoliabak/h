@@ -9,6 +9,9 @@
  * helpers under the site origin. Firebase documents this same-origin setup
  * for browsers that partition cross-origin authentication storage.
  *
+ *   GET /api/client-info   Return the caller's IP, ASN and AS owner without
+ *                          using the short-link store or requiring sign-in.
+ *
  * Two short-link jobs:
  *
  *   GET /<code>        look the code up and answer with a 307 to its target.
@@ -820,6 +823,58 @@ async function handleShortLink(request, env, url) {
   });
 }
 
+/* Quarto renders one shared page. Only the edge sees the connection for
+   this request. Never take a lookup target from the caller or store it. */
+function normalizeIp(value) {
+  if (typeof value !== 'string' || value.length > 45) return null;
+  if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(value)) {
+    return value.split('.').every(part => String(Number(part)) === part && Number(part) <= 255) ? value : null;
+  }
+  if (!value.includes(':') || !/^[0-9a-f:.]+$/i.test(value)) return null;
+  try {
+    return new URL('https://[' + value + ']/').hostname.slice(1, -1);
+  } catch (error) {
+    return null;
+  }
+}
+
+function readConnectingIp(request) {
+  const ip = normalizeIp(request.headers.get('CF-Connecting-IP'));
+  if (!ip || ip.includes(':') || Number(ip.split('.')[0]) < 240) return ip;
+  /* Pseudo IPv4 overwrite mode preserves the original IPv6 separately. */
+  const paired = normalizeIp(request.headers.get('CF-Connecting-IPv6'));
+  return paired && paired.includes(':') ? paired : null;
+}
+
+function clientInfoResponse(method, status, payload) {
+  const headers = noStoreHeaders({
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cross-Origin-Resource-Policy': 'same-origin',
+    'Referrer-Policy': 'no-referrer'
+  });
+  headers.set('Cache-Control', 'private, no-store');
+  if (status === 405) headers.set('Allow', 'GET, HEAD');
+  return new Response(method === 'HEAD' ? null : JSON.stringify(payload), { status, headers });
+}
+
+function handleClientInfo(request) {
+  const method = request.method;
+  if (method !== 'GET' && method !== 'HEAD') {
+    return clientInfoResponse(method, 405, { error: 'method-not-allowed' });
+  }
+  const ip = readConnectingIp(request);
+  if (!ip) {
+    return clientInfoResponse(method, 503, { error: 'unavailable' });
+  }
+  const { asn, asOrganization } = request.cf || {};
+  const provider = typeof asOrganization === 'string' ? asOrganization.trim() : '';
+  return clientInfoResponse(method, 200, {
+    ip,
+    asn: Number.isInteger(asn) && asn > 0 && asn <= 4294967295 ? asn : null,
+    provider: provider && provider.length <= 256 && !/[\u0000-\u001f\u007f]/.test(provider) ? provider : null
+  });
+}
+
 async function handleRequest(request, env, now) {
   const url = new URL(request.url);
   if (url.pathname === '/__/auth' || url.pathname.indexOf('/__/auth/') === 0) {
@@ -827,6 +882,9 @@ async function handleRequest(request, env, now) {
   }
   if (url.pathname === API_ROOT || url.pathname.indexOf(API_ROOT + '/') === 0) {
     return handleApi(request, env, url, now);
+  }
+  if (url.pathname === '/api/client-info') {
+    return handleClientInfo(request);
   }
   if (url.pathname.indexOf('/api/') === 0 || url.pathname === '/api') {
     return json(404, { error: 'not-found', message: 'Unknown endpoint.' });
