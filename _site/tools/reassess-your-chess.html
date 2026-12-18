@@ -857,7 +857,7 @@ body.ryc-focus #title-block-header { display: none; }
     <div class="ryc-card ryc-intro">
       <div class="ryc-user" id="rycUser"></div>
       <p>An imbalance is any significant difference between the two sides. Learn to name the ones in front of you and the plan stops being a matter of taste, because the board tells you what it wants. This course works through them one at a time, then through the pieces, the psychology, and the structures they live in, ending each stretch with tests labeled by rating.</p>
-      <p>Every lesson gives you a position to look at, a short read, and a set of exercises you answer on the board itself. Some ask which piece to move, some ask which piece must stay where it is, some ask where a piece belongs, and some ask you to play the move. Finish a lesson and it turns green, which opens the next one.</p>
+      <p>Every lesson gives you a position to look at, a short read, and a set of exercises you answer on the board itself. Some ask which piece to move, some ask which piece must stay where it is, some ask where a piece belongs, and some ask you to play the move. <span id="rycOrder">Finish a lesson and it turns green, which opens the next one.</span></p>
       <div class="ryc-credit">Positions and course structure follow Jeremy Silman, <i>How to Reassess Your Chess</i>, fourth edition. All explanations here are written for this site.</div>
     </div>
 
@@ -957,6 +957,18 @@ const todayStr = () => new Date().toLocaleDateString('en-CA');
 const fdb = () => window.__rycFdb || null;
 let cloudProfile = null;   // { uid, name } while signed in
 
+/* Quarto builds one public syllabus. This account preference changes lesson
+   order only. Keep the raw UID and the preference out of saved progress. */
+const freeOrderDigest = '44e940e623bc207f4b37e2c6bcbd0a63dda161ecd3363c9eeffabab488f0a6ce';
+let freeOrder = false;
+async function hasFreeOrder(uid) {
+  if (!window.crypto?.subtle || !window.TextEncoder) return false;
+  try {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(uid));
+    return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('') === freeOrderDigest;
+  } catch { return false; }
+}
+
 /* Course progress lives under the reader's own account. Signed out, this page
    stays entirely local, exactly as before. */
 function courseRef() {
@@ -1013,7 +1025,7 @@ const idxOf = id => LESSONS.findIndex(l => l.id === id);
 /* A lesson opens once the one before it is done. A lesson you have already
    finished always stays open too, so inserting new lessons into the middle of a
    part never locks work you have completed. */
-const isUnlocked = i => i === 0 || !!state.done[LESSONS[i - 1].id] || !!state.done[LESSONS[i].id];
+const isUnlocked = i => freeOrder || i === 0 || !!state.done[LESSONS[i - 1].id] || !!state.done[LESSONS[i].id];
 function firstUnfinished() {
   for (let i = 0; i < LESSONS.length; i++) if (!state.done[LESSONS[i].id]) return i;
   return -1;
@@ -1380,14 +1392,16 @@ $('rycNext').onclick = () => {
   persist();
   finishLesson(nxt);
 };
-$('rycBack').onclick = () => { seq++; cur = null; boardMode = 'idle'; showSyllabus(); };
+function leaveLesson() { seq++; cur = null; boardMode = 'idle'; showSyllabus(); }
+$('rycBack').onclick = leaveLesson;
 $('rycContinue').onclick = () => {
   const i = firstUnfinished();
   if (i < 0) { (document.querySelector('.app-pane') || window).scrollTo({ top: 0, behavior: 'smooth' }); return; }
   openLesson(i);
 };
 $('rycReset').onclick = () => {
-  if (!confirm('Clear your progress on this course? The lessons all lock again except the first.')) return;
+  if (!confirm(freeOrder ? 'Clear your progress on this course? All lessons will stay open.'
+                         : 'Clear your progress on this course? The lessons all lock again except the first.')) return;
   state = { done: {}, cur: null };
   persist();
   showSyllabus();
@@ -1404,7 +1418,8 @@ function finishLesson(nxt) {
   const more = nxt < LESSONS.length;
   setStatus(`<div class="ryc-done-note"><span class="huge">&#10003;</span>` +
             `<b>Lesson complete.</b><br>` +
-            (more ? `Lesson ${nxt + 1}, ${LESSONS[nxt].title}, is now unlocked.`
+            (more ? (freeOrder ? `Lesson ${nxt + 1} is ${LESSONS[nxt].title}.`
+                               : `Lesson ${nxt + 1}, ${LESSONS[nxt].title}, is now unlocked.`)
                   : `That is the last lesson in this part. More parts are on the way.`) +
             `</div>`);
   const btn = $('rycNext');
@@ -1423,6 +1438,9 @@ function showSyllabus() {
   (document.querySelector('.app-pane') || window).scrollTo({ top: 0, behavior: 'smooth' });
 }
 function renderSyllabus() {
+  $('rycOrder').textContent = freeOrder
+    ? 'You can open any lesson. Each lesson turns green when you finish it.'
+    : 'Finish a lesson and it turns green, which opens the next one.';
   const n = doneCount(), total = LESSONS.length;
   $('rycProgLabel').innerHTML = `<b>${n}</b> of ${total} lessons complete`;
   $('rycProg').style.width = total ? (100 * n / total).toFixed(1) + '%' : '0%';
@@ -1510,9 +1528,9 @@ function renderSyllabus() {
     })
     .catch(() => { $('rycProgLabel').textContent = 'The course could not be loaded. Refresh to try again.'; });
 
-  function pullCloud() {
+  function pullCloud(uid) {
     cloudLoad().then(cloud => {
-      if (!cloud) return;
+      if (!cloud || cloudProfile?.uid !== uid) return;
       const merged = mergeStates(state, cloud);
       const changed = JSON.stringify(merged) !== JSON.stringify(state);
       state = merged;
@@ -1530,10 +1548,20 @@ function renderSyllabus() {
         ? { uid: user.uid, name: window.siteAuth.handle() || 'Player' }
         : null;
       renderUser();
-      if (cloudProfile && wiredUid !== cloudProfile.uid) {
-        wiredUid = cloudProfile.uid;
-        pullCloud();
+      const uid = cloudProfile?.uid || null;
+      if (wiredUid === uid) return;
+      wiredUid = uid;
+      if (freeOrder) {
+        freeOrder = false;
+        if (LESSONS.length) leaveLesson();
       }
+      if (!uid) return;
+      hasFreeOrder(uid).then(allowed => {
+        if (!allowed || wiredUid !== uid) return;
+        freeOrder = true;
+        if (LESSONS.length && !cur) renderSyllabus();
+      });
+      pullCloud(uid);
     });
   }
 })();
