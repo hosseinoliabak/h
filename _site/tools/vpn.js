@@ -5,6 +5,9 @@
  * account on every call, so nothing in this file is an authorization
  * boundary. Every value from the server is written with textContent or as an
  * SVG attribute set by this code, never as markup.
+ *
+ * The server filter is applied here, to data already returned for the
+ * period, so switching servers redraws at once without another request.
  */
 (function () {
   'use strict';
@@ -13,10 +16,17 @@
   var REQUEST_TIMEOUT_MS = 20000;
   var AUTO_REFRESH_MS = 2 * 60 * 1000;
   var PAGE_ROWS = 25;
-  /* Data colors identify a server in the chart. They carry meaning, so they
-     stay fixed rather than following the theme accent. */
+  var TOP_SITES = 20;
+  var FILTER_KEY = 'vpn-dashboard-servers';
+  /* Data colors identify a server in the chart and tables. They carry
+     meaning, so they stay fixed rather than following the theme accent. */
   var SERVER_COLORS = ['#2E8B57', '#4682B4', '#CC7000', '#6A0DAD', '#CC0000', '#87CEEB'];
   var SVG_NS = 'http://www.w3.org/2000/svg';
+  /* Two-label public suffixes common in this traffic, so "bbc.co.uk" stays
+     one site. Anything else groups on its last two labels. */
+  var TWO_LABEL_SUFFIXES = new Set(['co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'com.au', 'net.au', 'co.jp', 'co.kr', 'co.in',
+    'com.br', 'com.tr', 'com.cn', 'com.mx', 'co.ir', 'ac.ir', 'org.ir', 'gov.ir', 'co.nz', 'com.sg', 'com.hk']);
+  var NAME_LOOKUP_PORTS = new Set([53, 853]);
 
   var root = document.getElementById('vpn-dashboard');
   if (!root) return;
@@ -30,8 +40,12 @@
     google: $('vpn-signin-google'),
     github: $('vpn-signin-github'),
     content: $('vpn-content'),
+    serverFilter: $('vpn-server-filter'),
     refresh: $('vpn-refresh'),
     updated: $('vpn-updated'),
+    summary: $('vpn-summary'),
+    sites: $('vpn-sites'),
+    sitesMeta: $('vpn-sites-meta'),
     servers: $('vpn-servers'),
     chart: $('vpn-chart'),
     legend: $('vpn-legend'),
@@ -46,7 +60,89 @@
     rangeButtons: Array.prototype.slice.call(root.querySelectorAll('.vpn-range [data-days]'))
   };
 
-  var state = { user: null, days: 7, request: 0, timer: null, data: null };
+  /* selected: null means every server, otherwise a Set of server ids. */
+  var state = { user: null, days: 7, request: 0, timer: null, data: null, selected: readFilter() };
+
+  /* ------------------------------ filter ------------------------------ */
+
+  function readFilter() {
+    try {
+      var raw = window.localStorage.getItem(FILTER_KEY);
+      if (!raw) return null;
+      var list = JSON.parse(raw);
+      if (!Array.isArray(list)) return null;
+      var clean = list.filter(function (id) { return typeof id === 'string' && /^[a-z0-9]{1,12}$/.test(id); }).slice(0, 50);
+      return clean.length ? new Set(clean) : null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function saveFilter() {
+    try {
+      if (state.selected) window.localStorage.setItem(FILTER_KEY, JSON.stringify(Array.from(state.selected)));
+      else window.localStorage.removeItem(FILTER_KEY);
+    } catch (error) { /* storage blocked; the filter still works for this visit */ }
+  }
+
+  function allServerIds() {
+    return (state.data && state.data.servers ? state.data.servers : []).map(function (s) { return s.id; });
+  }
+
+  /* Ids of the servers in view, in their fixed order. */
+  function selectedIds() {
+    var all = allServerIds();
+    if (!state.selected) return all;
+    var picked = all.filter(function (id) { return state.selected.has(id); });
+    return picked.length ? picked : all;
+  }
+
+  function inView(row) {
+    return selectedIds().indexOf(row.server) >= 0;
+  }
+
+  function pick(rows) {
+    return (rows || []).filter(inView);
+  }
+
+  function toggleServer(id) {
+    var all = allServerIds();
+    var current = new Set(selectedIds());
+    if (id === '*') {
+      state.selected = null;
+    } else {
+      if (!state.selected) current = new Set();
+      if (current.has(id)) current.delete(id); else current.add(id);
+      state.selected = current.size === 0 || current.size === all.length ? null : current;
+    }
+    saveFilter();
+    if (state.data) draw();
+  }
+
+  function renderFilter() {
+    var all = state.data.servers || [];
+    var fragment = document.createDocumentFragment();
+    var everything = chip('All servers', !state.selected, function () { toggleServer('*'); });
+    fragment.appendChild(everything);
+    all.forEach(function (server) {
+      var on = !!state.selected && state.selected.has(server.id);
+      var node = chip(server.host, on, function () { toggleServer(server.id); });
+      var dot = el('span', 'vpn-dot');
+      dot.style.backgroundColor = serverColor(server.id);
+      node.insertBefore(dot, node.firstChild);
+      fragment.appendChild(node);
+    });
+    ui.serverFilter.replaceChildren(fragment);
+  }
+
+  function chip(label, pressed, onClick) {
+    var node = el('button', 'vpn-chip');
+    node.type = 'button';
+    node.setAttribute('aria-pressed', pressed ? 'true' : 'false');
+    node.appendChild(document.createTextNode(label));
+    node.addEventListener('click', onClick);
+    return node;
+  }
 
   /* ------------------------------ formatting ------------------------------ */
 
@@ -91,6 +187,10 @@
     return duration(diff) + ' ago';
   }
 
+  function count(n) {
+    try { return Number(n || 0).toLocaleString(); } catch (error) { return String(n || 0); }
+  }
+
   var regionNames = null;
   try { regionNames = new Intl.DisplayNames(['en'], { type: 'region' }); } catch (error) { regionNames = null; }
 
@@ -101,10 +201,26 @@
     return name && name !== code ? name + ' (' + code + ')' : code;
   }
 
+  function isAddress(host) {
+    return /^[0-9.]+$/.test(host) || host.indexOf(':') >= 0;
+  }
+
+  function siteOf(host) {
+    if (typeof host !== 'string' || !host || isAddress(host)) return null;
+    var labels = host.toLowerCase().replace(/\.$/, '').split('.');
+    if (labels.length <= 2) return labels.join('.');
+    var lastTwo = labels.slice(-2).join('.');
+    return TWO_LABEL_SUFFIXES.has(lastTwo) ? labels.slice(-3).join('.') : lastTwo;
+  }
+
   function serverName(id) {
     var list = state.data && state.data.servers ? state.data.servers : [];
     for (var i = 0; i < list.length; i += 1) if (list[i].id === id) return list[i].host;
     return String(id || '');
+  }
+
+  function shortName(id) {
+    return serverName(id).split('.')[0];
   }
 
   function serverColor(id) {
@@ -126,7 +242,7 @@
     container.replaceChildren(el('p', 'tool-note', text));
   }
 
-  /* columns: [{ label, value(row) -> string, numeric }] */
+  /* columns: [{ label, value(row) -> string, numeric, server }] */
   function table(container, columns, rows, emptyText) {
     if (!rows || rows.length === 0) { empty(container, emptyText || 'Nothing recorded in this period.'); return; }
     var shown = PAGE_ROWS;
@@ -135,8 +251,14 @@
     var thead = el('thead');
     var headRow = el('tr');
     columns.forEach(function (column) {
-      var th = el('th', column.numeric ? 'vpn-num' : '', column.label);
+      var th = el('th', column.numeric ? 'vpn-num' : '');
       th.scope = 'col';
+      if (column.color) {
+        var dot = el('span', 'vpn-dot');
+        dot.style.backgroundColor = column.color;
+        th.appendChild(dot);
+      }
+      th.appendChild(document.createTextNode(column.label));
       headRow.appendChild(th);
     });
     thead.appendChild(headRow);
@@ -147,7 +269,7 @@
     var more = el('button', 'tool-button vpn-more', '');
     more.type = 'button';
 
-    function draw() {
+    function paint() {
       var fragment = document.createDocumentFragment();
       rows.slice(0, shown).forEach(function (row) {
         var tr = el('tr');
@@ -171,14 +293,87 @@
       more.textContent = 'Show ' + Math.min(PAGE_ROWS, rows.length - shown) + ' more of ' + (rows.length - shown);
     }
 
-    more.addEventListener('click', function () { shown += PAGE_ROWS; draw(); });
-    draw();
+    more.addEventListener('click', function () { shown += PAGE_ROWS; paint(); });
+    paint();
     container.replaceChildren(wrap, more);
   }
 
-  var SERVER_COLUMN = { label: 'Server', server: true, value: function (r) { return serverName(r.server); } };
+  /* The Server column appears only while more than one server is in view. */
+  function withServer(columns) {
+    if (selectedIds().length <= 1) return columns;
+    return [{ label: 'Server', server: true, value: function (r) { return serverName(r.server); } }].concat(columns);
+  }
 
-  /* ------------------------------ rendering ------------------------------ */
+  /* ------------------------------ sections ------------------------------ */
+
+  function onlineCount(latest) {
+    var n = 0;
+    latest.forEach(function (h) {
+      if (h.stale) return;
+      (h.online || []).forEach(function (u) { n += (u.ips || []).length; });
+    });
+    return n;
+  }
+
+  function renderSummary(data) {
+    var up = 0;
+    var down = 0;
+    pick(data.hourly).forEach(function (r) { up += r.up; down += r.down; });
+    var sessions = pick(data.sessions);
+    var latest = pick(data.latest);
+    var running = latest.filter(function (h) { return !h.stale && h.xray_ok === 1 && h.nginx_ok === 1; }).length;
+    var online = onlineCount(latest);
+    var items = [
+      ['Downloaded', bytes(down)],
+      ['Uploaded', bytes(up)],
+      ['Sessions', count(sessions.length)],
+      ['Online now', online === 0 ? 'Nobody' : count(online) + (online === 1 ? ' address' : ' addresses')],
+      ['Servers running', running + ' of ' + selectedIds().length]
+    ];
+    var fragment = document.createDocumentFragment();
+    items.forEach(function (item) {
+      var box = el('div', 'vpn-stat');
+      box.appendChild(el('span', 'vpn-stat-label', item[0]));
+      box.appendChild(el('span', 'vpn-stat-value', item[1]));
+      fragment.appendChild(box);
+    });
+    ui.summary.replaceChildren(fragment);
+  }
+
+  function renderSites(data) {
+    var ids = selectedIds();
+    var sites = new Map();
+    pick(data.topDestinations).forEach(function (r) {
+      if (NAME_LOOKUP_PORTS.has(r.port)) return;
+      var site = siteOf(r.host);
+      if (!site) return;
+      var entry = sites.get(site);
+      if (!entry) {
+        entry = { site: site, total: 0, perServer: {}, hosts: new Set(), last: 0 };
+        sites.set(site, entry);
+      }
+      entry.total += r.count;
+      entry.perServer[r.server] = (entry.perServer[r.server] || 0) + r.count;
+      entry.hosts.add(r.host);
+      entry.last = Math.max(entry.last, r.last_ts || 0);
+    });
+    var rows = Array.from(sites.values()).sort(function (a, b) { return b.total - a.total; });
+    ui.sitesMeta.textContent = rows.length ? count(rows.length) + ' sites in this period' : '';
+    var columns = [
+      { label: '#', numeric: true, value: function (r) { return r.rank; } },
+      { label: 'Site', value: function (r) { return r.site; } },
+      { label: ids.length > 1 ? 'Total' : 'Connections', numeric: true, value: function (r) { return count(r.total); } }
+    ];
+    if (ids.length > 1) {
+      ids.forEach(function (id) {
+        columns.push({ label: shortName(id), color: serverColor(id), numeric: true, value: function (r) { return r.perServer[id] ? count(r.perServer[id]) : ''; } });
+      });
+    }
+    columns.push({ label: 'Names', numeric: true, value: function (r) { return r.hosts.size; } });
+    columns.push({ label: 'Last', value: function (r) { return when(r.last); } });
+    var top = rows.slice(0, TOP_SITES).map(function (r, i) { return Object.assign({ rank: i + 1 }, r); });
+    table(ui.sites, columns, top, 'No sites recorded in this period.');
+  }
 
   function renderServers(data) {
     var latestById = {};
@@ -194,15 +389,14 @@
       t.down += row.down;
     });
     var fragment = document.createDocumentFragment();
-    (data.servers || []).forEach(function (server) {
+    pick(data.servers.map(function (s) { return Object.assign({ server: s.id }, s); })).forEach(function (server) {
       var h = latestById[server.id];
       var card = el('article', 'vpn-card');
       card.style.borderTopColor = serverColor(server.id);
       var head = el('div', 'vpn-card-head');
       head.appendChild(el('h3', 'vpn-card-title', server.host));
       var ok = h && !h.stale && h.xray_ok === 1 && h.nginx_ok === 1;
-      var pill = el('span', 'vpn-state ' + (!h ? 'is-unknown' : ok ? 'is-ok' : 'is-bad'), !h ? 'No data yet' : h.stale ? 'Not reporting' : ok ? 'Running' : 'Service down');
-      head.appendChild(pill);
+      head.appendChild(el('span', 'vpn-state ' + (!h ? 'is-unknown' : ok ? 'is-ok' : 'is-bad'), !h ? 'No data yet' : h.stale ? 'Not reporting' : ok ? 'Running' : 'Service down'));
       card.appendChild(head);
       var facts = el('dl', 'vpn-facts');
       function fact(label, value) {
@@ -213,9 +407,7 @@
       fact('Region', server.region);
       fact('Today', bytes(t.down) + ' down, ' + bytes(t.up) + ' up');
       if (h) {
-        var online = 0;
-        (h.online || []).forEach(function (u) { online += (u.ips || []).length; });
-        fact('Online now', online === 0 ? 'Nobody' : online + (online === 1 ? ' address' : ' addresses'));
+        fact('Online now', onlineCount([h]) === 0 ? 'Nobody' : String(onlineCount([h])));
         fact('Last report', ago(h.ts, data.now));
         fact('Uptime', duration(h.uptime_s));
         fact('Load', h.load1 === null ? 'n/a' : String(h.load1));
@@ -231,7 +423,7 @@
   }
 
   function renderChart(data) {
-    var hourly = data.hourly || [];
+    var ids = selectedIds();
     var byHour = data.days <= 1;
     var buckets = new Map();
     var start = new Date((data.now - data.days * 86400) * 1000);
@@ -244,7 +436,7 @@
     }
     var totalUp = 0;
     var totalDown = 0;
-    hourly.forEach(function (row) {
+    pick(data.hourly).forEach(function (row) {
       var d = new Date(row.hour * 1000);
       if (byHour) d.setMinutes(0, 0, 0); else d.setHours(0, 0, 0, 0);
       var bucket = buckets.get(d.getTime());
@@ -258,49 +450,52 @@
     var max = 0;
     keys.forEach(function (k) {
       var sum = 0;
-      Object.keys(buckets.get(k)).forEach(function (s) { sum += buckets.get(k)[s]; });
+      ids.forEach(function (id) { sum += buckets.get(k)[id] || 0; });
       max = Math.max(max, sum);
     });
-    var width = 720;
+    var width = 900;
     var height = 220;
-    var padLeft = 64;
-    var padBottom = 28;
+    var padLeft = 70;
+    var padBottom = 26;
     var plotW = width - padLeft - 8;
     var plotH = height - padBottom - 12;
     var svg = document.createElementNS(SVG_NS, 'svg');
     svg.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
     svg.setAttribute('class', 'vpn-svg');
     svg.setAttribute('role', 'img');
-    svg.setAttribute('aria-label', 'Traffic per ' + (byHour ? 'hour' : 'day') + ' for each server');
-    function line(y, label) {
+    svg.setAttribute('aria-label', 'Traffic per ' + (byHour ? 'hour' : 'day') + ' for the selected servers');
+    function text(x, y, anchor, value) {
+      var t = document.createElementNS(SVG_NS, 'text');
+      t.setAttribute('x', x);
+      t.setAttribute('y', y);
+      t.setAttribute('text-anchor', anchor);
+      t.setAttribute('class', 'vpn-axis');
+      t.textContent = value;
+      svg.appendChild(t);
+    }
+    for (var g = 0; g <= 4; g += 1) {
+      var y = 12 + plotH - (plotH * g) / 4;
       var l = document.createElementNS(SVG_NS, 'line');
       l.setAttribute('x1', padLeft); l.setAttribute('x2', width - 8);
       l.setAttribute('y1', y); l.setAttribute('y2', y);
       l.setAttribute('class', 'vpn-grid');
       svg.appendChild(l);
-      var t = document.createElementNS(SVG_NS, 'text');
-      t.setAttribute('x', padLeft - 6); t.setAttribute('y', y + 4);
-      t.setAttribute('text-anchor', 'end');
-      t.setAttribute('class', 'vpn-axis');
-      t.textContent = label;
-      svg.appendChild(t);
+      text(padLeft - 6, y + 4, 'end', max ? bytes((max * g) / 4) : (g === 0 ? '0' : ''));
     }
-    for (var g = 0; g <= 4; g += 1) line(12 + plotH - (plotH * g) / 4, max ? bytes((max * g) / 4) : (g === 0 ? '0' : ''));
     var slot = plotW / Math.max(1, keys.length);
     var barW = Math.max(2, slot * 0.7);
-    var servers = (data.servers || []).map(function (s) { return s.id; });
-    var labelEvery = Math.max(1, Math.ceil(keys.length / 10));
+    var labelEvery = Math.max(1, Math.ceil(keys.length / 12));
     keys.forEach(function (k, index) {
       var x = padLeft + index * slot + (slot - barW) / 2;
-      var y = 12 + plotH;
-      servers.forEach(function (id) {
+      var top = 12 + plotH;
+      ids.forEach(function (id) {
         var value = buckets.get(k)[id] || 0;
         if (!value || !max) return;
         var h = (value / max) * plotH;
-        y -= h;
+        top -= h;
         var rect = document.createElementNS(SVG_NS, 'rect');
         rect.setAttribute('x', x.toFixed(1));
-        rect.setAttribute('y', y.toFixed(1));
+        rect.setAttribute('y', top.toFixed(1));
         rect.setAttribute('width', barW.toFixed(1));
         rect.setAttribute('height', Math.max(1, h).toFixed(1));
         rect.setAttribute('fill', serverColor(id));
@@ -310,23 +505,18 @@
         svg.appendChild(rect);
       });
       if (index % labelEvery === 0) {
-        var t = document.createElementNS(SVG_NS, 'text');
-        t.setAttribute('x', (padLeft + index * slot + slot / 2).toFixed(1));
-        t.setAttribute('y', height - 8);
-        t.setAttribute('text-anchor', 'middle');
-        t.setAttribute('class', 'vpn-axis');
-        t.textContent = new Date(k).toLocaleString(undefined, byHour ? { hour: '2-digit' } : { month: 'short', day: 'numeric' });
-        svg.appendChild(t);
+        text((padLeft + index * slot + slot / 2).toFixed(1), height - 8, 'middle',
+          new Date(k).toLocaleString(undefined, byHour ? { hour: '2-digit' } : { month: 'short', day: 'numeric' }));
       }
     });
     ui.chart.replaceChildren(svg);
     var legend = document.createDocumentFragment();
-    (data.servers || []).forEach(function (s) {
+    ids.forEach(function (id) {
       var item = el('span', 'vpn-legend-item');
       var dot = el('span', 'vpn-dot');
-      dot.style.backgroundColor = serverColor(s.id);
+      dot.style.backgroundColor = serverColor(id);
       item.appendChild(dot);
-      item.appendChild(document.createTextNode(s.host));
+      item.appendChild(document.createTextNode(serverName(id)));
       legend.appendChild(item);
     });
     ui.legend.replaceChildren(legend);
@@ -337,65 +527,65 @@
     return list.map(function (l) { return (l.ip || 'address removed') + (l.country ? ' (' + l.country + ')' : ''); }).join(', ');
   }
 
-  function render(data) {
-    state.data = data;
-    var account = data.account || {};
-    ui.account.textContent = 'Signed in with ' + (account.provider === 'github.com' ? 'GitHub' : 'Google') + (account.email ? ' as ' + account.email : '') + '.';
-    ui.account.hidden = false;
-    ui.updated.textContent = 'Updated ' + new Date(data.now * 1000).toLocaleTimeString();
-    renderServers(data);
+  function draw() {
+    var data = state.data;
+    renderFilter();
+    renderSummary(data);
+    renderSites(data);
     renderChart(data);
-    table(ui.sessions, [
-      SERVER_COLUMN,
-      { label: 'User', value: function (r) { return r.user; } },
+    table(ui.sessions, withServer([
       { label: 'Started', value: function (r) { return when(r.start); } },
       { label: 'Ended', value: function (r) { return data.now - r.end < 600 ? 'Active' : when(r.end); } },
       { label: 'Length', numeric: true, value: function (r) { return duration(r.end - r.start); } },
       { label: 'Down', numeric: true, value: function (r) { return bytes(r.down); } },
       { label: 'Up', numeric: true, value: function (r) { return bytes(r.up); } },
       { label: 'From', value: function (r) { return locations(r.locations); } }
-    ], data.sessions, 'No sessions in this period.');
-    table(ui.countries, [
-      SERVER_COLUMN,
+    ]), pick(data.sessions), 'No sessions in this period.');
+    renderServers(data);
+    table(ui.countries, withServer([
       { label: 'Country', value: function (r) { return country(r.country); } },
-      { label: 'Tunnels', numeric: true, value: function (r) { return r.tunnels; } },
+      { label: 'Tunnels', numeric: true, value: function (r) { return count(r.tunnels); } },
       { label: 'Data sent', numeric: true, value: function (r) { return bytes(r.bytes); } },
       { label: 'Last seen', value: function (r) { return when(r.last_ts); } }
-    ], data.countries, 'No connections in this period.');
-    table(ui.clients, [
-      SERVER_COLUMN,
+    ]), pick(data.countries), 'No connections in this period.');
+    var destinationColumns = withServer([
+      { label: 'Domain', value: function (r) { return r.host; } },
+      { label: 'Port', numeric: true, value: function (r) { return r.port + '/' + r.network; } },
+      { label: 'Connections', numeric: true, value: function (r) { return count(r.count); } },
+      { label: 'Last', value: function (r) { return when(r.last_ts); } }
+    ]);
+    table(ui.topDestinations, destinationColumns, pick(data.topDestinations), 'No domains recorded in this period.');
+    table(ui.recentDestinations, destinationColumns, pick(data.recentDestinations), 'No domains recorded in this period.');
+    table(ui.clients, withServer([
       { label: 'Address', value: function (r) { return r.ip || 'Removed after 7 days'; } },
       { label: 'Country', value: function (r) { return country(r.country); } },
-      { label: 'Tunnels', numeric: true, value: function (r) { return r.tunnels; } },
+      { label: 'Tunnels', numeric: true, value: function (r) { return count(r.tunnels); } },
       { label: 'Tunnel time', numeric: true, value: function (r) { return duration(r.dur_total); } },
       { label: 'Longest', numeric: true, value: function (r) { return duration(r.dur_max); } },
       { label: 'Data sent', numeric: true, value: function (r) { return bytes(r.bytes); } },
-      { label: 'First seen', value: function (r) { return when(r.first_ts); } },
       { label: 'Last seen', value: function (r) { return when(r.last_ts); } }
-    ], data.clients, 'No client addresses in this period.');
-    var destinationColumns = [
-      SERVER_COLUMN,
-      { label: 'User', value: function (r) { return r.user; } },
-      { label: 'Domain', value: function (r) { return r.host; } },
-      { label: 'Port', numeric: true, value: function (r) { return r.port + '/' + r.network; } },
-      { label: 'Connections', numeric: true, value: function (r) { return r.count; } },
-      { label: 'Last', value: function (r) { return when(r.last_ts); } }
-    ];
-    table(ui.topDestinations, destinationColumns, data.topDestinations, 'No domains recorded in this period.');
-    table(ui.recentDestinations, destinationColumns, data.recentDestinations, 'No domains recorded in this period.');
-    table(ui.rejects, [
-      SERVER_COLUMN,
+    ]), pick(data.clients), 'No client addresses in this period.');
+    table(ui.rejects, withServer([
       { label: 'Address', value: function (r) { return r.ip || 'Removed after 7 days'; } },
       { label: 'Reason', value: function (r) { return r.reason; } },
-      { label: 'Count', numeric: true, value: function (r) { return r.count; } },
+      { label: 'Count', numeric: true, value: function (r) { return count(r.count); } },
       { label: 'Last', value: function (r) { return when(r.last_ts); } }
-    ], data.rejects, 'No refused connections in this period.');
+    ]), pick(data.rejects), 'No refused connections in this period.');
     table(ui.audit, [
       { label: 'When', value: function (r) { return when(r.ts); } },
       { label: 'Outcome', value: function (r) { return r.outcome; } },
       { label: 'Account', value: function (r) { return r.uid || 'none'; } },
       { label: 'Address', value: function (r) { return r.ip || ''; } }
     ], data.refusedAccess, 'No refused sign-ins.');
+  }
+
+  function render(data) {
+    state.data = data;
+    var account = data.account || {};
+    ui.account.textContent = 'Signed in with ' + (account.provider === 'github.com' ? 'GitHub' : 'Google') + (account.email ? ' as ' + account.email : '') + '.';
+    ui.account.hidden = false;
+    ui.updated.textContent = 'Updated ' + new Date(data.now * 1000).toLocaleTimeString();
+    draw();
   }
 
   /* ------------------------------ data ------------------------------ */

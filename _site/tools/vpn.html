@@ -6,7 +6,7 @@
 
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
 
-<meta name="description" content="Private dashboard for the site owner’s VPN servers, showing traffic, sessions, client locations, visited domains, and server health in one place.">
+<meta name="description" content="Private dashboard for the site owner’s VPN servers, showing traffic, sessions, top sites, client locations, and server health with a server filter.">
 
 <title>VPN Dashboard – H’s Notes</title>
 <style>
@@ -84,10 +84,10 @@ ul.task-list li input[type="checkbox"] {
 
 <link rel="stylesheet" href="../styles.css?v=32ba5cba">
 <meta property="og:title" content="VPN Dashboard – H’s Notes">
-<meta property="og:description" content="Private dashboard for the site owner’s VPN servers, showing traffic, sessions, client locations, visited domains, and server health in one place.">
+<meta property="og:description" content="Private dashboard for the site owner’s VPN servers, showing traffic, sessions, top sites, client locations, and server health with a server filter.">
 <meta property="og:site_name" content="H’s Notes">
 <meta name="twitter:title" content="VPN Dashboard – H’s Notes">
-<meta name="twitter:description" content="Private dashboard for the site owner’s VPN servers, showing traffic, sessions, client locations, visited domains, and server health in one place.">
+<meta name="twitter:description" content="Private dashboard for the site owner’s VPN servers, showing traffic, sessions, top sites, client locations, and server health with a server filter.">
 <meta name="twitter:card" content="summary">
 <link rel="canonical" href="https://oliabak.com/tools/vpn">
 <script type="application/ld+json" data-breadcrumbs="1">
@@ -691,7 +691,7 @@ ul.task-list li input[type="checkbox"] {
 
 <div>
   <div class="description">
-    Private dashboard for the site owner’s VPN servers, showing traffic, sessions, client locations, visited domains, and server health in one place.
+    Private dashboard for the site owner’s VPN servers, showing traffic, sessions, top sites, client locations, and server health with a server filter.
   </div>
 </div>
 
@@ -709,12 +709,12 @@ ul.task-list li input[type="checkbox"] {
 
 
 <!-- interactive-tool -->
-<link rel="stylesheet" href="vpn.css?v=72b5b68e">
+<link rel="stylesheet" href="vpn.css?v=e489793e">
 
 <div class="tool-page" id="vpn-dashboard">
   <div class="tool-intro">
     <div class="tool-intro-text">
-      <p>Traffic, sessions, client locations, visited domains, and health for every VPN server, combined in one view. Each table names the server a row came from. The servers report every five minutes, so the newest numbers can be up to five minutes old.</p>
+      <p>Traffic, sessions, top sites, and health for the VPN servers. Pick one server, several, or all of them, and every number below follows that choice. The servers report every five minutes.</p>
     </div>
   </div>
 
@@ -733,19 +733,32 @@ ul.task-list li input[type="checkbox"] {
   </section>
 
   <div id="vpn-content" hidden="">
-    <div class="tool-actions vpn-toolbar">
-      <div class="vpn-range" role="group" aria-label="Time range">
-        <button type="button" class="tool-button" data-days="1" aria-pressed="false">24 hours</button>
-        <button type="button" class="tool-button" data-days="7" aria-pressed="true">7 days</button>
-        <button type="button" class="tool-button" data-days="30" aria-pressed="false">30 days</button>
+    <div class="vpn-filters">
+      <div class="vpn-filter-row">
+        <span class="vpn-filter-label" id="vpn-server-label">Servers</span>
+        <div class="vpn-chips" id="vpn-server-filter" role="group" aria-labelledby="vpn-server-label"></div>
       </div>
-      <button type="button" class="tool-button" id="vpn-refresh">Refresh</button>
-      <span class="tool-list-meta" id="vpn-updated"></span>
+      <div class="vpn-filter-row">
+        <span class="vpn-filter-label" id="vpn-range-label">Period</span>
+        <div class="vpn-chips vpn-range" role="group" aria-labelledby="vpn-range-label">
+          <button type="button" class="vpn-chip" data-days="1" aria-pressed="false">24 hours</button>
+          <button type="button" class="vpn-chip" data-days="7" aria-pressed="true">7 days</button>
+          <button type="button" class="vpn-chip" data-days="30" aria-pressed="false">30 days</button>
+        </div>
+        <button type="button" class="tool-button vpn-refresh" id="vpn-refresh">Refresh</button>
+        <span class="tool-list-meta" id="vpn-updated"></span>
+      </div>
     </div>
 
-    <section class="tool-panel" aria-labelledby="vpn-servers-heading">
-      <h2 id="vpn-servers-heading" class="anchored">Servers</h2>
-      <div class="vpn-cards" id="vpn-servers"></div>
+    <div class="vpn-summary" id="vpn-summary"></div>
+
+    <section class="tool-panel" aria-labelledby="vpn-sites-heading">
+      <div class="tool-panel-head">
+        <h2 id="vpn-sites-heading" class="anchored">Top 20 sites</h2>
+        <span class="tool-list-meta" id="vpn-sites-meta"></span>
+      </div>
+      <p class="tool-note">Connections per site, with subdomains grouped under their site. Bare IP addresses and name lookups are left out. With more than one server selected, each server gets its own column.</p>
+      <div id="vpn-sites"></div>
     </section>
 
     <section class="tool-panel" aria-labelledby="vpn-traffic-heading">
@@ -759,35 +772,47 @@ ul.task-list li input[type="checkbox"] {
 
     <section class="tool-panel" aria-labelledby="vpn-sessions-heading">
       <h2 id="vpn-sessions-heading" class="anchored">Sessions</h2>
-      <p class="tool-note">A session is a run of activity with no gap longer than fifteen minutes. Times are in your local time zone.</p>
+      <p class="tool-note">A session is a run of activity with no gap longer than fifteen minutes, shown in your local time.</p>
       <div id="vpn-sessions"></div>
     </section>
 
-    <section class="tool-panel" aria-labelledby="vpn-clients-heading">
-      <h2 id="vpn-clients-heading" class="anchored">Where connections came from</h2>
-      <p class="tool-note">Each VMess connection is one tunnel. Tunnel time is how long tunnels stayed open, summed.</p>
+    <section class="tool-panel" aria-labelledby="vpn-servers-heading">
+      <h2 id="vpn-servers-heading" class="anchored">Server health</h2>
+      <div class="vpn-cards" id="vpn-servers"></div>
+    </section>
+
+    <section class="tool-panel" aria-labelledby="vpn-countries-heading">
+      <h2 id="vpn-countries-heading" class="anchored">Where connections came from</h2>
       <div id="vpn-countries"></div>
-      <div id="vpn-clients"></div>
     </section>
 
-    <section class="tool-panel" aria-labelledby="vpn-destinations-heading">
-      <h2 id="vpn-destinations-heading" class="anchored">Visited domains</h2>
-      <p class="tool-note">Encrypted traffic hides the page address, so the server sees the domain name and port only. A bare IP address means the app connected without a name the server could read.</p>
+    <details class="tool-panel vpn-details">
+      <summary>All domains</summary>
+      <p class="tool-note">Every name and address the servers connected to, including subdomains, bare IP addresses, and name lookups. Encrypted traffic hides the page address, so only the domain and port are visible.</p>
       <div id="vpn-top-destinations"></div>
-      <h3 class="vpn-subheading anchored">Most recent</h3>
-      <div id="vpn-recent-destinations"></div>
-    </section>
+    </details>
 
-    <section class="tool-panel" aria-labelledby="vpn-rejects-heading">
-      <h2 id="vpn-rejects-heading" class="anchored">Refused connections</h2>
+    <details class="tool-panel vpn-details">
+      <summary>Most recent domains</summary>
+      <div id="vpn-recent-destinations"></div>
+    </details>
+
+    <details class="tool-panel vpn-details">
+      <summary>Client addresses</summary>
+      <p class="tool-note">Each VMess connection is one tunnel. Tunnel time is how long tunnels stayed open, summed.</p>
+      <div id="vpn-clients"></div>
+    </details>
+
+    <details class="tool-panel vpn-details">
+      <summary>Refused connections</summary>
       <p class="tool-note">Requests a server turned away, such as a wrong account id, an unsupported encryption setting, or a scanner probing the address.</p>
       <div id="vpn-rejects"></div>
-    </section>
+    </details>
 
-    <section class="tool-panel" aria-labelledby="vpn-audit-heading">
-      <h2 id="vpn-audit-heading" class="anchored">Refused dashboard sign-ins</h2>
+    <details class="tool-panel vpn-details">
+      <summary>Refused dashboard sign-ins</summary>
       <div id="vpn-audit"></div>
-    </section>
+    </details>
   </div>
 
   <section class="tool-panel" aria-labelledby="vpn-about-heading">
@@ -795,12 +820,12 @@ ul.task-list li input[type="checkbox"] {
     <ul>
       <li>Each server sends a signed summary every five minutes. A summary that fails the signature check is discarded.</li>
       <li>Client IP addresses and visited domains are kept for seven days. Countries are kept for thirty days. Traffic totals and server health are kept for ninety days.</li>
-      <li>The dashboard data stays on the server side until an allowed account asks for it, and every request is checked again before any data is returned.</li>
+      <li>The server filter is remembered in this browser only. The data itself stays on the server side until an allowed account asks for it.</li>
     </ul>
   </section>
 </div>
 
-<script src="vpn.js?v=9ba28f12"></script>
+<script src="vpn.js?v=6ec360c3"></script>
 
 
 
