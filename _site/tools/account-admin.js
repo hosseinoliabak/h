@@ -37,6 +37,7 @@
     } }
     finally { if (epoch === state.epoch) { state.busy = false; controls(); } }
   }
+  // Hub access (2026-12-22): granting knowledge access also opens the agent hub.
   function actionButton(label, action, account) {
     var button = node('button', label, 'tool-button'); button.type = 'button';
     button.addEventListener('click', function () {
