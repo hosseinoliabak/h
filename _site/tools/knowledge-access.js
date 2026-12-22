@@ -3,7 +3,7 @@
   if (!document.getElementById('knowledge-access')) return;
   var state = { user: null, epoch: 0, busy: false, approval: null };
   var description = $('description').textContent;
-  function resetCopy() { $('description').textContent = description; $('heading').textContent = 'Approve knowledge connection'; $('approve').textContent = 'Approve read-only connection'; }
+  function resetCopy() { $('description').textContent = description; $('heading').textContent = 'Authorize an assistant'; $('approve').textContent = 'Authorize'; }
   var nonce = new URLSearchParams(window.location.search).get('mcp_request');
   if (!/^[a-f0-9]{32}$/.test(nonce || '')) nonce = null;
   function $(id) { return document.getElementById('ka-' + id); }
@@ -36,8 +36,8 @@
     try {
       var permission = await call({ action: 'knowledge-status' });
       if (epoch !== state.epoch) return;
-      if (permission.allowed !== true) { status('The site owner has not granted knowledge access to this account.'); return; }
-      if (!nonce) { status('Your account has knowledge permission. Start a new knowledge connection from your assistant app. Retrieval requires the owner’s computer to be online.'); return; }
+      if (permission.allowed !== true) { status('This account is not approved. The site owner approves accounts on the admin page.'); return; }
+      if (!nonce) { status('Authorized. This account has full access. To connect an assistant, add the connector URL https://mcp.oliabak.com/hub in its settings.'); return; }
       var data = await workerJson('/approval-info?request=' + nonce);
       if (epoch !== state.epoch || !state.user) return;
       if (data.nonce !== nonce || typeof data.clientId !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(data.clientId) || typeof data.clientName !== 'string' || data.clientName.length > 100 || typeof data.redirectHost !== 'string' || data.redirectHost.length > 255 || !Number.isSafeInteger(data.expiresAt) || data.expiresAt <= Date.now() || !Array.isArray(data.scopes) || data.scopes.length !== 1 || !['knowledge.read', 'knowledge.runner'].includes(data.scopes[0])) throw new Error('Invalid approval.');
@@ -46,15 +46,17 @@
         $('heading').textContent = 'Approve Mac retrieval worker';
         $('description').textContent = 'Authorize this separate read-only Mac worker to claim library lookups from owner-approved accounts and publish bounded excerpts through the authenticated gateway. The full index and Qdrant remain local. This does not grant shell access, arbitrary file reads, chat access or research execution. Pending lookups expire after 48 hours and completed results after one hour. Revoking this worker stops further claims and publication.';
         $('approve').textContent = 'Approve Mac retrieval worker';
-      } else if (permission.owner === true) {
-        // An owner knowledge grant also opens the agent hub at /hub, which the
-        // owner chose to run with full access on 2026-12-21.
-        $('description').textContent = 'Knowledge access covers the entire approved indexed library. Because this is the site owner account, the same connection also opens the agent hub at mcp.oliabak.com/hub. The hub runs the AI reviewers, the library and any tool added later on the owner\u2019s computer, with the same access the local agents have, including reading files there. Review prompts go to the reviewers\u2019 model providers. The connection does not grant access to conversations, account administration or research execution. The hub is unavailable while the computer is offline. Revoking the connection closes both.';
-        $('approve').textContent = 'Approve owner connection';
+      } else {
+        // A knowledge grant opens the agent hub at /hub with full access. The
+        // owner chose that on 2026-12-21 and opened it to approved accounts on
+        // 2026-12-22.
+        $('heading').textContent = 'Authorize ' + data.clientName;
+        $('description').textContent = 'Approved accounts get full access through the agent hub at mcp.oliabak.com/hub: the AI reviewers, the shared library and any tool added later, all running on the owner\u2019s computer with the same access the local agents have, including reading files there. Review prompts go to the reviewers\u2019 model providers. The connection does not grant account administration. Results pass through the authenticated gateway, and the hub is unavailable while that computer is offline. A connection lasts up to 30 days, and revoking the account\u2019s approval ends it.';
+        $('approve').textContent = 'Authorize';
       }
       state.approval = data;
       $('client').textContent = 'Connecting app: ' + data.clientName + '. Callback host: ' + data.redirectHost + '.';
-      $('consent').hidden = false; status(permission.owner === true && data.scopes[0] === 'knowledge.read' ? 'Review this connection, then explicitly approve it.' : 'Review this read-only connection, then explicitly approve it.'); controls();
+      $('consent').hidden = false; status(data.scopes[0] === 'knowledge.read' ? 'Your account is authorized for full access. Check the app and its callback host, then click Authorize.' : 'Review this read-only worker, then explicitly approve it.'); controls();
     } catch { if (epoch === state.epoch) status('The connection is unavailable or expired. Check your account and start connecting again from your assistant.'); }
   }
   $('approve').addEventListener('click', async function () {
@@ -69,6 +71,7 @@
       if (epoch !== state.epoch) return;
       var redirect = new URL(data.redirectTo);
       if (redirect.host !== approval.redirectHost || redirect.username || redirect.password || redirect.hash || !(redirect.protocol === 'https:' || redirect.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(redirect.hostname))) throw new Error('Invalid callback.');
+      status('Authorized. Returning to ' + approval.redirectHost + '.');
       window.location.assign(redirect.href);
     } catch { if (epoch === state.epoch) status('No connection success was confirmed. Sign in again with the invited account, then try approving or start a fresh connection.'); }
     finally { if (epoch === state.epoch) { state.busy = false; controls(); } }
@@ -78,7 +81,7 @@
   function onUser(user) {
     resetCopy(); state.epoch += 1; state.user = user; state.busy = false; state.approval = null;
     $('consent').hidden = true; $('client').textContent = ''; controls();
-    if (user) load(); else status('Sign in to check your knowledge access.');
+    if (user) load(); else status('Sign in to check your access.');
   }
   function boot() {
     if (!window.siteAuth) { status('Sign-in is unavailable. Reload to try again.'); return; }

@@ -42,7 +42,7 @@
     button.addEventListener('click', function () {
       state.pending = action === 'knowledge-access' ? { action: action, uid: account.uid, enabled: !account.knowledgeAllowed, version: account.knowledgeVersion } : { action: action, uid: account.uid };
       $('confirm-text').textContent = label + ' for ' + (account.email || account.handle || account.uid) + '?';
-      $('confirm-note').textContent = action === 'knowledge-access' ? (account.knowledgeAllowed ? 'Revoking blocks subsequent knowledge requests. Granting again requires a new connection. Previously delivered text cannot be recalled.' : 'This permits read-only retrieval from the entire shared knowledge library, including indexed notes and reference materials. It grants no account administration, research execution, shell access, or source editing. The shared search service still needs to be connected.') : 'Administrator accounts are protected. Disabling blocks new sign-ins and private website access. Revoking ends the current sessions; an enabled account can sign in again. Existing services that validate old tokens independently can take up to one hour to recognize revocation. Public tools remain public.';
+      $('confirm-note').textContent = action === 'knowledge-access' ? (account.knowledgeAllowed ? 'Revoking blocks subsequent hub and library requests. Granting again requires a new connection. Previously delivered text cannot be recalled.' : 'This grants full access through the agent hub: the AI reviewers, the shared library and any tool added later, all running on the owner\u2019s computer with the same access the local agents have, including reading files there. It grants no account administration. The account still authorizes each assistant on the connection page.') : 'Administrator accounts are protected. Disabling blocks new sign-ins and private website access. Revoking ends the current sessions; an enabled account can sign in again. Existing services that validate old tokens independently can take up to one hour to recognize revocation. Public tools remain public.';
       $('confirm').showModal();
     }); return button;
   }
@@ -63,7 +63,7 @@
       tr.appendChild(node('td', date(account.lastSignInAt))); tr.appendChild(node('td', String(account.count))); tr.appendChild(node('td', date(account.createdAt)));
       var knowledge = node('td');
       knowledge.appendChild(node('span', account.protected ? 'Owner access' : account.knowledgeAllowed ? 'Allowed' : 'Not granted'));
-      if (!account.protected && (!account.disabled || account.knowledgeAllowed)) knowledge.appendChild(actionButton(account.knowledgeAllowed ? 'Revoke knowledge access' : 'Grant knowledge access', 'knowledge-access', account));
+      if (!account.protected && (!account.disabled || account.knowledgeAllowed)) knowledge.appendChild(actionButton(account.knowledgeAllowed ? 'Revoke hub access' : 'Grant hub access', 'knowledge-access', account));
       tr.appendChild(knowledge);
       var actions = node('td');
       if (!account.protected) { actions.appendChild(actionButton(account.disabled ? 'Enable' : 'Disable', account.disabled ? 'enable' : 'disable', account)); actions.appendChild(actionButton('Revoke sessions', 'revoke', account)); }
