@@ -46,10 +46,15 @@
         $('heading').textContent = 'Approve Mac retrieval worker';
         $('description').textContent = 'Authorize this separate read-only Mac worker to claim library lookups from owner-approved accounts and publish bounded excerpts through the authenticated gateway. The full index and Qdrant remain local. This does not grant shell access, arbitrary file reads, chat access or research execution. Pending lookups expire after 48 hours and completed results after one hour. Revoking this worker stops further claims and publication.';
         $('approve').textContent = 'Approve Mac retrieval worker';
+      } else if (permission.owner === true) {
+        // An owner knowledge grant also opens the agent hub at /hub, which the
+        // owner chose to run with full access on 2026-12-21.
+        $('description').textContent = 'Knowledge access covers the entire approved indexed library. Because this is the site owner account, the same connection also opens the agent hub at mcp.oliabak.com/hub. The hub runs the AI reviewers, the library and any tool added later on the owner\u2019s computer, with the same access the local agents have, including reading files there. Review prompts go to the reviewers\u2019 model providers. The connection does not grant access to conversations, account administration or research execution. The hub is unavailable while the computer is offline. Revoking the connection closes both.';
+        $('approve').textContent = 'Approve owner connection';
       }
       state.approval = data;
       $('client').textContent = 'Connecting app: ' + data.clientName + '. Callback host: ' + data.redirectHost + '.';
-      $('consent').hidden = false; status('Review this read-only connection, then explicitly approve it.'); controls();
+      $('consent').hidden = false; status(permission.owner === true && data.scopes[0] === 'knowledge.read' ? 'Review this connection, then explicitly approve it.' : 'Review this read-only connection, then explicitly approve it.'); controls();
     } catch { if (epoch === state.epoch) status('The connection is unavailable or expired. Check your account and start connecting again from your assistant.'); }
   }
   $('approve').addEventListener('click', async function () {
